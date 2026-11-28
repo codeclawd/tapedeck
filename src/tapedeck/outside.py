@@ -29,6 +29,10 @@ logger = logging.getLogger("tapedeck")
 TIMEOUT = 10
 # How much each service's vote counts. SoundCloud's related tracks mix in fan re-uploads, so it counts less.
 SOURCE_WEIGHT = {"youtube": 1.0, "spotify": 1.0, "soundcloud": 0.6}
+# A song's radio on Spotify and its related tracks on SoundCloud change slowly, and asking again costs 3-5 requests
+# (1-2 s) on every autoplay and feed build. Ranking against your history happens afterwards, so a kept answer is fine.
+CACHE_TTL = 6 * 3600
+CACHE_MAX = 500
 
 
 def _artists(names: str) -> list[str]:
@@ -214,10 +218,12 @@ def parse_sc(t: dict) -> Track:
 class Sources:
     """Asks every outside service at once; one that fails or is slow just doesn't vote."""
 
-    def __init__(self, sources=None, budget: float = 12.0):
+    def __init__(self, sources=None, budget: float = 12.0, ttl: float = CACHE_TTL):
         self.sources = sources if sources is not None else [SpotifyRadio(), SoundCloudRelated()]
-        self.budget = budget
+        self.budget, self.ttl = budget, ttl
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="outside")
+        self._cache: dict[tuple, tuple[float, dict]] = {}
+        self._lock = threading.Lock()
 
     def similar(self, seed: dict) -> dict[str, list[dict]]:
         """Songs like this song, from every service."""
@@ -231,12 +237,28 @@ class Sources:
         want = Track.from_dict(seed)
         if not want.title or not want.artists:
             return {}
+        k = (method, want.title.casefold().strip(), want.artists[0].casefold().strip())
+        with self._lock:
+            hit = self._cache.get(k)
+        if hit and time.monotonic() - hit[0] < self.ttl:
+            return _copy(hit[1])
         jobs = {s.name: self._pool.submit(getattr(s, method), want) for s in self.sources if hasattr(s, method)}
-        out, deadline = {}, time.monotonic() + self.budget
+        out, deadline, complete = {}, time.monotonic() + self.budget, True
         for name, job in jobs.items():
             try:
                 out[name] = [t.to_dict() for t in job.result(timeout=max(0.1, deadline - time.monotonic()))]
             except Exception as e:
+                complete = False
                 job.cancel()  # still queued: don't run it late; running: its own HTTP timeouts end it
                 logger.warning("%s recommendations unavailable for %r: %s: %s", name, want.title, type(e).__name__, e)
+        if complete:  # a service that failed or ran late may answer next time, so a partial answer isn't kept
+            with self._lock:
+                self._cache[k] = (time.monotonic(), _copy(out))
+                if len(self._cache) > CACHE_MAX:  # oldest first
+                    for old, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:CACHE_MAX // 5]:
+                        self._cache.pop(old, None)
         return out
+
+
+def _copy(votes: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    return {name: [dict(t) for t in tracks] for name, tracks in votes.items()}
