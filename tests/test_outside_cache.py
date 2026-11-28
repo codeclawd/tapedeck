@@ -53,3 +53,12 @@ def test_a_caller_changing_its_copy_does_not_change_the_kept_answer():
     got["artists"].append("Someone else")
     kept = src.similar(SEED)["spotify"][0]
     assert kept["title"] == "Next 1" and kept["artists"] == ["B"]
+
+
+def test_norm_remembers_strings_it_has_folded():
+    """2026-11-28: re-folding the same titles was ~80% of a warm autoplay."""
+    from tapedeck.match import norm
+    first = norm("Été du Nord (Remastered 2026) ")
+    hits = norm.cache_info().hits
+    assert norm("Été du Nord (Remastered 2026) ") == first == "ete du nord"
+    assert norm.cache_info().hits == hits + 1

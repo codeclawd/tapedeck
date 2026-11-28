@@ -14,6 +14,7 @@ Rules, in order:
   ("Drake" vs "Drake Bell", tribute acts) are rejected. Durations within 10 s.
 Known edge: Spotify joins credits with commas, so a band named "Earth, Wind & Fire" also matches a candidate "Earth".
 """
+import functools
 import re
 import unicodedata
 from difflib import SequenceMatcher
@@ -97,6 +98,9 @@ def _fold(s: str) -> str:
     return "".join(out)
 
 
+# Autoplay and the feed compare the same few hundred titles and names thousands of times per request; folding them
+# again each time was ~80% of a warm autoplay (profiled 2026-11-28). The answer depends only on the string.
+@functools.lru_cache(maxsize=16384)
 def norm(s: str) -> str:
     s = _fold(_split(s)[0])
     s = "".join(c if c.isalnum() or unicodedata.category(c).startswith("M") else " " for c in s)
