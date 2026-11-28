@@ -48,5 +48,8 @@ def test_answers_expire(monkeypatch):
 
 def test_a_caller_changing_its_copy_does_not_change_the_kept_answer():
     src = outside.Sources([Counting()])
-    src.similar(SEED)["spotify"][0]["title"] = "changed"
-    assert src.similar(SEED)["spotify"][0]["title"] == "Next 1"
+    got = src.similar(SEED)["spotify"][0]
+    got["title"] = "changed"
+    got["artists"].append("Someone else")
+    kept = src.similar(SEED)["spotify"][0]
+    assert kept["title"] == "Next 1" and kept["artists"] == ["B"]

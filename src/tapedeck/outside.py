@@ -261,4 +261,6 @@ class Sources:
 
 
 def _copy(votes: dict[str, list[dict]]) -> dict[str, list[dict]]:
-    return {name: [dict(t) for t in tracks] for name, tracks in votes.items()}
+    """Each track and its lists (artists) are copied, so no caller can change a kept answer."""
+    return {name: [{k: list(v) if isinstance(v, list) else v for k, v in t.items()} for t in tracks]
+            for name, tracks in votes.items()}
