@@ -287,6 +287,8 @@ function syncPosition() {
 audio.addEventListener("durationchange", syncPosition);
 audio.addEventListener("ratechange", syncPosition);
 audio.addEventListener("seeked", syncPosition);
+// iOS 16.4+: mark our audio as media playback, so it is treated like a music app's when the screen locks.
+if (navigator.audioSession) { try { navigator.audioSession.type = "playback"; } catch (e) { /* unsupported */ } }
 if ("mediaSession" in navigator) {
   const ms = navigator.mediaSession, set = (n, f) => { try { ms.setActionHandler(n, f); } catch (e) { /* unsupported action */ } };
   set("nexttrack", next);
