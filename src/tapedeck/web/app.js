@@ -432,7 +432,7 @@ async function hide(rule) {
   } catch (err) { toast(err.message, true); }
 }
 
-function openMenu(anchor, t) {
+function openMenu(anchor, t, extra = []) {
   const m = $("#menu");
   m.replaceChildren();
   const item = (ic, label, fn) => h("button", { onclick: () => { closeMenu(); fn(); } }, icon(ic), label);
@@ -454,6 +454,7 @@ function openMenu(anchor, t) {
   }
   const artist = t.kind === "artist" ? t.title : (t.artists || [])[0];
   if (artist) m.append(item("eye-slash", `Hide ${artist} from agents`, () => hide({ kind: "artist", key: artist, ref: t.artist_id, label: artist })));
+  if (extra.length) m.append(h("hr"), ...extra.map(([ic, label, fn]) => item(ic, label, fn)));
   m.hidden = false;
   if (PHONE()) { m.style.left = m.style.top = ""; return; }  // a bottom sheet on the phone (CSS places it)
   const r = anchor.getBoundingClientRect();
@@ -636,6 +637,7 @@ async function pollBusy() {
     $("#busy").textContent = n;
     $("#tab-badge").hidden = !n;
     $("#tab-badge").textContent = n;
+    if (PHONE()) pJobs(jobs);
     if (n) busyTimer = setTimeout(pollBusy, 4000);
   } catch { /* the badge is best-effort */ }
 }
@@ -1196,6 +1198,153 @@ if (window.visualViewport) {
   vv.addEventListener("scroll", place);
 }
 
+// Pushed pages get a round back button: iOS gives a Home Screen app no edge swipe back.
+// The stack tells an in-app back (history.back) from a page opened directly (go to its parent instead).
+const hashStack = [location.hash || "#/discover"];
+window.addEventListener("hashchange", () => {
+  const hsh = location.hash || "#/discover";
+  if (hashStack.length > 1 && hashStack[hashStack.length - 2] === hsh) hashStack.pop(); else hashStack.push(hsh);
+});
+function pBack(parent) { if (hashStack.length > 1) history.back(); else location.hash = parent; }
+function pNav(parent, ...right) {
+  return h("div", { class: "p-nav" }, h("button", { class: "p-rb", "aria-label": "Back", onclick: () => pBack(parent) }, icon("caret-left")), h("span", { class: "p-sp" }), ...right);
+}
+const pTitle = (title, sub) => h("div", { class: "p-ttl" }, h("h1", { class: "p-one", text: title }), sub ? h("p", { text: sub }) : null);
+const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
+// Library hub: Downloaded, Liked songs, History, Artists, Activity, then the two newest downloads.
+const running = (jobs) => jobs.filter((j) => j.status === "queued" || j.status === "running");
+function pActivityRow(jobs) {
+  const j = running(jobs)[0];
+  if (!j) return h("a", { class: "p-li", id: "lib-activity", href: "#/activity" }, icon("list-checks"), h("b", { text: "Activity" }),
+    h("span", { class: "p-n", text: `${jobs.filter((x) => x.status === "done").length} finished` }), h("i", { class: "ph ph-caret-right p-go" }));
+  const pct = j.total ? Math.round(((j.done || 0) / j.total) * 100) : 0;
+  return h("a", { class: "p-li two", id: "lib-activity", href: "#/activity" }, icon("list-checks"),
+    h("div", { class: "p-lt" }, h("b", { text: "Activity" }), h("small", { class: "p-one", text: `${j.status === "queued" ? "Waiting to download" : "Downloading"} ${j.label || ""}`.trim() }),
+      h("div", { class: "p-pbar", style: "margin-top:5px" }, h("i", { style: `width:${pct}%` }))),
+    h("span", { class: "p-live", text: j.total ? `${j.done || 0} of ${j.total}` : j.status }), h("i", { class: "ph ph-caret-right p-go" }));
+}
+function pJobs(jobs) {
+  const row = $("#lib-activity");
+  if (row) row.replaceWith(pActivityRow(jobs));
+}
+async function pLibrary() {
+  const live = fresh(), head = pHead("Library");
+  view.replaceChildren(head, pSkeleton());
+  const li = (ic, label, href, n) => h("a", { class: "p-li", href }, icon(ic), h("b", { text: label }), n == null ? null : h("span", { class: "p-n", text: n }), h("i", { class: "ph ph-caret-right p-go" }));
+  const [lib, likes, taste, jobs] = await Promise.all(["/api/library?limit=500", "/api/likes", "/api/taste", "/api/jobs?limit=50"].map((u) => api(u).catch((err) => err)));
+  if (!live()) return;
+  const count = (x, cap) => (Array.isArray(x) ? (cap && x.length >= cap ? `${cap}+` : x.length) : null);
+  const parts = [head, h("div", { class: "p-list" },
+    li("arrow-circle-down", "Downloaded", "#/library/downloaded", count(lib, 500)),
+    li("heart", "Liked songs", "#/library/likes", count(likes)),
+    li("clock-counter-clockwise", "History", "#/library/history"),
+    li("microphone-stage", "Artists", "#/library/artists", count(taste)),
+    pActivityRow(Array.isArray(jobs) ? jobs : []))];
+  if (Array.isArray(lib) && lib.length) {
+    const tracks = lib.slice(0, 2).map((r) => ({ ...r, kind: "song", owned: true }));
+    parts.push(pSec("Recently downloaded"), h("div", { class: "p-grid" }, tracks.map((t) => pCard(t, tracks, "Downloaded"))));
+  }
+  view.replaceChildren(...parts);
+  markPlaying();
+}
+// A list of songs behind the hub: title, Play plus one more button, rows with a trailing mark.
+async function pSongList({ title, url, sub, mark, second, empty, from, map = (x) => x }) {
+  const live = fresh(), nav = pNav("#/library", h("a", { class: "p-rb", href: "#/search", "aria-label": "Search" }, icon("magnifying-glass")));
+  view.replaceChildren(nav, pTitle(title), pSkeleton());
+  try {
+    const tracks = (await api(url)).map(map);
+    if (!live()) return;
+    if (!tracks.length) { view.replaceChildren(nav, pTitle(title), pEmpty(...empty)); return; }
+    view.replaceChildren(nav, pTitle(title, sub(tracks)),
+      h("div", { class: "p-btns" }, h("button", { class: "p-btn pri", onclick: () => playList(tracks, 0, from) }, ficon("play"), "Play"), second(tracks)),
+      h("div", { class: "p-rows", style: "padding-top:10px" }, tracks.map((t, k) => pRow(t, { onclick: () => playList(tracks, k, from), end: [h("span", { class: "p-ib on" }, ficon(mark)), pMore(t)] }))));
+    markPlaying();
+  } catch (err) { if (live()) view.replaceChildren(nav, pTitle(title), pFailed(`Could not load ${title}`, err, route)); }
+}
+const pLikes = () => pSongList({
+  title: "Liked songs", url: "/api/likes", mark: "heart", from: "Liked songs",
+  sub: (ts) => plural(ts.length, "song"),
+  second: (ts) => h("button", { class: "p-btn", onclick: () => {
+    const items = ts.filter((t) => !t.owned && t.video_id).map((t) => ({ video_id: t.video_id, title: t.title, artist: artistsOf(t) }));
+    if (items.length) download(items, "Liked songs"); else toast("Every liked song is already in your library");
+  } }, icon("download-simple"), "Download all"),
+  empty: ["heart", "No liked songs yet", "Tap Like on a song and it shows up here."],
+});
+const pDownloaded = () => pSongList({
+  title: "Downloaded", url: "/api/library?limit=500", mark: "check-circle", from: "Downloaded",
+  map: (r) => ({ ...r, kind: "song", owned: true }),
+  sub: (ts) => `${plural(ts.length, "song")} · in your music folder on the server`,
+  second: () => h("a", { class: "p-btn", href: "#/activity" }, icon("list-checks"), "Activity"),
+  empty: ["arrow-circle-down", "Nothing downloaded yet", "Use Keep on a song, or Download on an album or a Spotify link."],
+});
+// History: your plays, newest first, grouped by local day. Clear and per-row remove use DELETE /api/history.
+const dayOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+function dayLabel(d) {
+  const diff = Math.round((dayOf(new Date()) - dayOf(d)) / 86400000);
+  return diff === 0 ? "Today" : diff === 1 ? "Yesterday" : d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "short" });
+}
+async function pHistory() {
+  const live = fresh(), title = pTitle("History", "What you played. Genius learns from this list.");
+  const clear = h("button", { class: "p-txtb", onclick: async () => {
+    if (!confirm("Clear your listening history? Likes stay, and Genius rebuilds from what is left.")) return;
+    try { const r = await api("/api/history", { method: "DELETE" }); toast(r.removed === 1 ? "Cleared 1 entry" : `Cleared ${r.removed || 0} entries`); pHistory(); }
+    catch (err) { toast(err.message, true); }
+  } }, "Clear history");
+  const nav = pNav("#/library", clear);
+  view.replaceChildren(nav, title, pSkeleton());
+  try {
+    // Plays only, and back-to-back plays of one song as one row (its Remove deletes all of them).
+    const rows = [];
+    for (const r of await api("/api/history?limit=100")) {
+      if (r.event !== "play" || !r.video_id) continue;
+      const last = rows[rows.length - 1];
+      if (last && last.video_id === r.video_id && dayOf(new Date(last.ts * 1000)) === dayOf(new Date(r.ts * 1000))) last.ids.push(r.id);
+      else rows.push({ ...r, ids: [r.id] });
+    }
+    if (!live()) return;
+    clear.hidden = !rows.length;
+    if (!rows.length) { view.replaceChildren(nav, title, pEmpty("clock-counter-clockwise", "Nothing played yet", "Songs you play show up here, grouped by day.")); return; }
+    const tracks = rows.map((r) => ({ title: r.title, artists: r.artist ? [r.artist] : [], album: r.album, album_id: r.album_id, artist_id: r.artist_id, video_id: r.video_id, cover: r.cover, kind: "song" }));
+    const parts = [nav, title];
+    let day = null, box = null;
+    rows.forEach((r, k) => {
+      const d = new Date(r.ts * 1000), label = dayLabel(d);
+      if (label !== day) { day = label; box = h("div", { class: "p-rows", style: "padding-top:0" }); parts.push(h("div", { class: "p-day", text: label }), box); }
+      const t = tracks[k], more = h("button", { class: "p-ib", "aria-label": `More for ${t.title}`, "data-menu": true, onclick: (e) => {
+        e.stopPropagation();
+        openMenu(e.currentTarget, t, [["trash", "Remove from history", async () => {
+          try {
+            for (const hid of r.ids) await api(`/api/history/${hid}`, { method: "DELETE" });
+            toast(`Removed ${t.title} from history`);
+            pHistory();
+          } catch (err) { toast(err.message, true); }
+        }]]);
+      } }, icon("dots-three"));
+      box.append(pRow(t, { onclick: () => playList([t]), end: [h("span", { class: "p-when", text: `${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}` }), more] }));
+    });
+    view.replaceChildren(...parts);
+    markPlaying();
+  } catch (err) { if (live()) view.replaceChildren(nav, title, pFailed("Could not load History", err, pHistory)); }
+}
+// Artists: your top artists (Genius taste), each opens its artist page.
+async function pArtists() {
+  const live = fresh(), nav = pNav("#/library"), title = pTitle("Artists", "The artists you play most. Genius ranks them.");
+  view.replaceChildren(nav, title, pSkeleton());
+  try {
+    const taste = await api("/api/taste");
+    if (!live()) return;
+    const go = (a) => {
+      if (a.artist_id) { location.hash = `#/artist/${a.artist_id}`; return; }
+      Object.assign(PS, { q: a.name, scope: "artists" });  // no catalog id: look the name up instead
+      location.hash = "#/search";
+    };
+    view.replaceChildren(nav, title, taste.length ? h("div", { class: "p-list" }, taste.map((a) => h("div", { class: "p-li", ...tap(() => go(a)) },
+      icon("microphone-stage"), h("b", { class: "p-one", text: a.name }), h("i", { class: "ph ph-caret-right p-go" }))))
+      : pEmpty("microphone-stage", "No artists yet", "Play a few songs and your top artists show up here."));
+  } catch (err) { if (live()) view.replaceChildren(nav, title, pFailed("Could not load Artists", err, pArtists)); }
+}
+
 // Phone router: returns false for a page that still uses the desktop view.
 const LIBRARY_TAB = ["library", "activity", "privacy", "system"];
 function pRoute(name, id) {
@@ -1205,9 +1354,14 @@ function pRoute(name, id) {
     a.classList.toggle("on", on);
     a.querySelector(".ph").classList.toggle("fill", on);
   });
+  pollBusy();  // the Library badge must also show jobs started elsewhere (an agent, another device)
   $("#tabbar").hidden = name === "search";
   $("#searchbar").hidden = name !== "search";
-  const views = { discover: () => pDiscover(), search: () => { pSearch(); $("#p-q").focus(); } };
+  const sub = { downloaded: pDownloaded, likes: pLikes, history: pHistory, artists: pArtists };
+  const views = {
+    discover: () => pDiscover(), search: () => { pSearch(); $("#p-q").focus(); },
+    library: () => (sub[id] || pLibrary)(),
+  };
   const fn = views[name] || (name ? null : views.discover);
   if (!fn) return false;
   fn();
