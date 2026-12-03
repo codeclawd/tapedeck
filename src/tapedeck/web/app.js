@@ -52,6 +52,7 @@ function signOut() {
   if (TOKEN) fetch("/api/logout", { method: "POST", headers: { Authorization: `Bearer ${TOKEN}` } }).catch(() => {});
   closeFs();
   closeQueue();
+  if (PHONE()) pCloseAll();
   localStorage.removeItem("tapedeck.token");
   TOKEN = "";
   $("#app").hidden = true;
@@ -264,7 +265,7 @@ audio.addEventListener("error", () => {
   if (current()) toast(`Stream failed for ${current().title}. The server couldn't fetch it from YouTube.`, true);
 });
 let seeking = false;
-for (const id of ["#seek", "#fs-seek"]) {
+for (const id of ["#seek", "#fs-seek", "#pnp-seek", "#ps-seek"]) {
   $(id).addEventListener("input", () => (seeking = true));
   $(id).addEventListener("change", (e) => { if (audio.duration) audio.currentTime = (e.target.value / 1000) * audio.duration; seeking = false; });
 }
@@ -313,6 +314,7 @@ function openQueue() { queuePanel.hidden = false; renderQueue(); $("#queue-close
 function closeQueue() { if (queuePanel.hidden) return; queuePanel.hidden = true; }
 function toggleQueue() { if (queuePanel.hidden) openQueue(); else closeQueue(); }
 function renderQueue() {
+  if (PHONE()) pRenderQueue();
   if (queuePanel.hidden) return;
   $("#queue-count").textContent = P.queue.length ? `${P.queue.length - P.i - 1 < 0 ? 0 : P.queue.length - P.i - 1} up next` : "";
   if (!P.queue.length) { queueList.replaceChildren(h("li", { class: "q-empty muted", text: "Nothing queued. Play a song, or use Play next or Add to queue from a song's menu." })); return; }
@@ -340,10 +342,12 @@ function queueRow(t, k) {
     h("button", { class: "icon", title: "Remove from queue", "aria-label": `Remove ${t.title}`, onclick: () => removeFromQueue(k) }, icon("x")));
 }
 // Drag with pointer events (works for mouse and touch); the row follows the pointer, the rest slide aside.
-function dragRow(e, grip, k) {
+// list holds one row per queue slot starting at queue index `base` (the phone sheet lists only what is up next).
+function dragRow(e, grip, qk, list = queueList, base = 0) {
   if (e.button) return;
   e.preventDefault();
-  const rows = [...queueList.children], rects = rows.map((r) => r.getBoundingClientRect());
+  const k = qk - base;
+  const rows = [...list.children], rects = rows.map((r) => r.getBoundingClientRect());
   const row = rows[k], startY = e.clientY, ht = rects[k].height;
   let to = k;
   grip.setPointerCapture(e.pointerId);
@@ -363,7 +367,7 @@ function dragRow(e, grip, k) {
     grip.removeEventListener("pointercancel", done);
     rows.forEach((r) => (r.style.transform = ""));
     row.classList.remove("dragging");
-    if (ev.type === "pointerup") moveInQueue(k, to);
+    if (ev.type === "pointerup") moveInQueue(qk, to + base);
   };
   grip.addEventListener("pointermove", move);
   grip.addEventListener("pointerup", done);
@@ -398,6 +402,7 @@ $("#np-open").addEventListener("click", openFs);
 $("#fs-close").addEventListener("click", closeFs);
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  if (PHONE() && pEscape()) return;
   if (fsOpen()) closeFs();  // the full-screen player owns Escape while it is open
   else closeQueue();
 });
@@ -405,7 +410,9 @@ document.addEventListener("keydown", (e) => {
 function toggleLike(t) {
   if (!t) return;
   t.liked = !t.liked;
+  if (t.video_id) LIKED[t.liked ? "add" : "delete"](t.video_id);
   event(t, t.liked ? "like" : "unlike");
+  if (PHONE() && t === current()) pNow();
   if (t === current()) { $("#np-like").classList.toggle("on", t.liked); $("#fs-like").classList.toggle("on", t.liked); }
   toast(t.liked ? `Liked ${t.title}` : `Removed like from ${t.title}`);
 }
@@ -788,25 +795,252 @@ view.addEventListener("touchend", (e) => {
 }, { passive: true });
 const routeName = () => location.hash.split("/")[1] || "discover";
 
-// Capsule mini player and the cover tint behind every page.
+// Capsule mini player, Now Playing and its sheets; all follow the current track.
+const LIKED = new Set();  // like state survives a reload: read /api/likes once at start
+const isLiked = (t) => !!(t && (t.liked || LIKED.has(t.video_id)));
 function pNow() {
   const t = current();
   $("#cap").hidden = !t;
   pTint(t);
-  if (!t) return;
-  $("#cap-title").textContent = t.title;
-  $("#cap-artist").textContent = artistsOf(t);
-  const img = $("#cap-cover");
-  if (t.cover) img.src = cover(t, 120); else img.removeAttribute("src");
+  if (!t) { pCloseAll(); return; }
+  for (const pre of ["cap", "pnp", "ps"]) {
+    $(`#${pre}-title`).textContent = t.title;
+    $(`#${pre}-artist`).textContent = artistsOf(t);
+    const img = $(`#${pre}-cover`), src = cover(t, pre === "pnp" ? 700 : 120);
+    if (src) img.src = src; else img.removeAttribute("src");
+  }
+  $("#pnp-from").textContent = P.from ? `Playing from ${P.from}` : "Now Playing";
+  const liked = isLiked(t);
+  const like = $("#act-like");
+  like.classList.toggle("on", liked);
+  like.replaceChildren(liked ? ficon("heart") : icon("heart"), h("span", { text: liked ? "Liked" : "Like" }));
+  $("#ps-like").classList.toggle("on", liked);
+  $("#ps-like").replaceChildren(liked ? ficon("heart") : icon("heart"));
+  $("#ps-like").setAttribute("aria-label", liked ? "Remove like" : "Like");
+  const keep = $("#act-keep");
+  keep.disabled = !!t.owned;
+  keep.classList.toggle("on", !!t.owned);
+  keep.replaceChildren(t.owned ? ficon("check-circle") : icon("download-simple"), h("span", { text: t.owned ? "In your library" : "Keep" }));
+  if (pOpen()) pLoadLyrics(t);
+  pPeek();
   pProgress(audio.currentTime || 0, audio.duration || 0);
 }
 function pProgress(c, d) {
   $("#cap-prog").style.width = `${d ? Math.min(100, (c / d) * 100) : 0}%`;
+  for (const pre of ["pnp", "ps"]) {
+    $(`#${pre}-t-cur`).textContent = fmt(c) || "0:00";
+    $(`#${pre}-t-dur`).textContent = fmt(d) || "0:00";
+    const seek = $(`#${pre}-seek`);
+    if (!seeking) seek.value = d ? Math.round((c / d) * 1000) : 0;
+    seek.style.setProperty("--pct", `${seek.value / 10}%`);
+  }
+  pLyricLine(c);
 }
-$("#cap-open").addEventListener("click", openFs);
-$("#cap-toggle").setAttribute("data-toggle", "");
+for (const id of ["#pnp-seek", "#ps-seek"]) $(id).addEventListener("input", (e) => e.target.style.setProperty("--pct", `${e.target.value / 10}%`));
+for (const pre of ["pnp", "ps"]) {
+  $(`#${pre}-prev`).addEventListener("click", prev);
+  $(`#${pre}-next`).addEventListener("click", next);
+  $(`#${pre}-toggle`).addEventListener("click", togglePlay);
+}
+$("#act-like").addEventListener("click", () => toggleLike(current()));
+$("#ps-like").addEventListener("click", () => toggleLike(current()));
+$("#act-keep").addEventListener("click", () => { const t = current(); if (t) download([{ video_id: t.video_id, title: t.title, artist: artistsOf(t) }]); });
+$("#act-radio").addEventListener("click", () => { const t = current(); if (t) startRadio(t); });
+$("#act-hide").addEventListener("click", () => { const t = current(); if (t) hide({ kind: "song", key: t.video_id, label: `${t.title} by ${artistsOf(t)}` }); });
+$("#cap-open").addEventListener("click", pOpenNow);
 $("#cap-toggle").addEventListener("click", togglePlay);
 $("#cap-next").addEventListener("click", next);
+$("#pnp-more").addEventListener("click", (e) => { const t = current(); if (t) openMenu(e.currentTarget, t); });
+
+// Sheets slide up from the bottom (180 ms) and down (140 ms), per tokens.md.
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+function slideUp(el) {
+  el.hidden = false;
+  if (!calm.matches) el.animate([{ transform: "translateY(100%)", opacity: 0.6 }, { transform: "none", opacity: 1 }], { duration: 180, easing: "cubic-bezier(.2,.8,.2,1)" });
+}
+function slideDown(el, from = 0) {
+  if (el.hidden) return;
+  const done = () => { el.hidden = true; el.style.transform = ""; };
+  if (calm.matches) return done();
+  el.animate([{ transform: `translateY(${from}px)` }, { transform: "translateY(100%)" }], { duration: 140, easing: "ease-in" }).onfinish = done;
+  el.style.transform = "translateY(100%)";
+}
+const pnp = $("#pnp"), psheet = $("#psheet");
+const pOpen = () => !pnp.hidden || !psheet.hidden;
+function pOpenNow() {
+  if (P.i < 0 || !pnp.hidden) return;
+  closeMenu();
+  $("#app").inert = true;
+  slideUp(pnp);
+  pLoadLyrics(current());
+  $("#pnp-close").focus();
+}
+function pCloseNow(from = 0) {
+  if (pnp.hidden) return;
+  pCloseSheet();
+  slideDown(pnp, from);
+  $("#app").inert = false;
+  $("#cap-open").focus();
+}
+function pOpenSheet(tab) {
+  if (P.i < 0) return;
+  if (tab === "lyrics" && LY.data === false) tab = "queue";
+  pTab = tab;
+  if (psheet.hidden) slideUp(psheet);
+  pSheetTab();
+  $("#ps-close").focus();
+}
+function pCloseSheet(from = 0) { if (!psheet.hidden) slideDown(psheet, from); }
+function pCloseAll() { psheet.hidden = pnp.hidden = true; psheet.style.transform = pnp.style.transform = ""; $("#app").inert = false; }
+function pEscape() {
+  if (!psheet.hidden) { pCloseSheet(); return true; }
+  if (!pnp.hidden) { pCloseNow(); return true; }
+  return false;
+}
+$("#pnp-close").addEventListener("click", () => pCloseNow());
+$("#ps-close").addEventListener("click", () => pCloseSheet());
+document.querySelectorAll("[data-sheet]").forEach((b) => b.addEventListener("click", () => pOpenSheet(b.dataset.sheet)));
+
+// Swipe down on a sheet's top zone: the sheet follows the finger; past 120 px or faster than 0.5 px/ms it closes,
+// otherwise it springs back in 140 ms. Buttons inside the zone keep their taps.
+function swipeDown(zone, sheet, close) {
+  zone.addEventListener("pointerdown", (e) => {
+    if (e.button || e.target.closest("button")) return;
+    const y0 = e.clientY;
+    let dy = 0, lastY = y0, lastT = e.timeStamp, speed = 0;
+    zone.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      dy = Math.max(0, ev.clientY - y0);
+      if (ev.timeStamp > lastT) speed = (ev.clientY - lastY) / (ev.timeStamp - lastT);
+      lastY = ev.clientY;
+      lastT = ev.timeStamp;
+      sheet.style.transform = `translateY(${dy}px)`;
+    };
+    const up = (ev) => {
+      zone.removeEventListener("pointermove", move);
+      zone.removeEventListener("pointerup", up);
+      zone.removeEventListener("pointercancel", up);
+      if (ev.type === "pointerup" && (dy > 120 || (dy > 24 && speed > 0.5))) return close(dy);
+      sheet.style.transform = "";
+      if (dy && !calm.matches) sheet.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }], { duration: 140, easing: "ease-out" });
+    };
+    zone.addEventListener("pointermove", move);
+    zone.addEventListener("pointerup", up);
+    zone.addEventListener("pointercancel", up);
+  });
+}
+swipeDown($("#pnp-drag"), pnp, pCloseNow);
+swipeDown($("#ps-drag"), psheet, pCloseSheet);
+// Swipe the peek sheet up (or tap its tabs) to open the full sheet.
+$("#peek").addEventListener("pointerdown", (e) => {
+  if (e.button || e.target.closest("button")) return;
+  const y0 = e.clientY;
+  const up = (ev) => { $("#peek").removeEventListener("pointerup", up); if (y0 - ev.clientY > 40) pOpenSheet(pTab); };
+  $("#peek").addEventListener("pointerup", up);
+});
+
+// Lyrics: GET /api/lyrics/{id}; when synced, the line with the largest t at or below currentTime is lit, and a tap seeks there.
+const LY = { vid: null, data: null, k: -1 };  // data: null while loading, false when there are none
+let pTab = "lyrics";
+async function pLoadLyrics(t) {
+  if (!t || LY.vid === t.video_id) return;
+  Object.assign(LY, { vid: t.video_id, data: null, k: -1 });
+  pLyricsUi();
+  let data = false;
+  try {
+    const d = await api(`/api/lyrics/${encodeURIComponent(t.video_id)}`);
+    const lines = (d.lines || []).filter((l) => l.text && l.text.trim());
+    if (lines.length) data = { ...d, lines };
+  } catch (err) { /* none for this song */ }
+  if (LY.vid !== t.video_id) return;
+  LY.data = data;
+  if (data && psheet.hidden) pTab = "lyrics";
+  if (!data && pOpen()) toast("No lyrics for this song", true);
+  pLyricsUi();
+}
+function pLyricsUi() {
+  const none = LY.data === false;
+  document.querySelectorAll('[data-sheet="lyrics"]').forEach((b) => (b.hidden = none));
+  if (none && pTab === "lyrics") pTab = "queue";
+  const box = $("#ps-lyrics"), d = LY.data;
+  box.classList.toggle("plain", !!(d && !d.synced));
+  box.replaceChildren(...(d ? d.lines.map((l) => h("p", { text: l.text, onclick: () => { if (d.synced && l.t != null && audio.duration) { audio.currentTime = l.t; } } })) : []));
+  $("#ps-src").textContent = d ? `Lyrics from ${d.source}${d.synced ? " · tap a line to jump there" : ""}` : "";
+  LY.k = -1;
+  pLyricLine(audio.currentTime || 0);
+  pSheetTab();
+  pPeek();
+}
+function pLyricLine(c) {
+  const d = LY.data;
+  if (!d || !d.synced) return;
+  let k = -1;
+  d.lines.forEach((l, j) => { if (l.t != null && l.t <= c) k = j; });
+  if (k === LY.k) return;
+  LY.k = k;
+  const box = $("#ps-lyrics");
+  [...box.children].forEach((p, j) => { p.classList.toggle("on", j === k); p.classList.toggle("past", j < k); });
+  const on = box.children[Math.max(k, 0)];
+  if (on && !psheet.hidden) box.scrollTo({ top: Math.max(0, on.offsetTop - box.clientHeight * 0.3), behavior: calm.matches ? "auto" : "smooth" });
+  pPeek();
+}
+function pSheetTab() {
+  document.querySelectorAll("[data-sheet]").forEach((b) => b.classList.toggle("on", b.dataset.sheet === pTab));
+  $("#ps-lyrics").hidden = $("#ps-src").hidden = pTab !== "lyrics";
+  $("#ps-queue").hidden = pTab !== "queue";
+  if (pTab === "queue") pRenderQueue();
+  else { const on = $("#ps-lyrics").children[Math.max(LY.k, 0)]; if (on) $("#ps-lyrics").scrollTop = Math.max(0, on.offsetTop - $("#ps-lyrics").clientHeight * 0.3); }
+}
+// Peek sheet under the transport: the lit lyric line and the next one, or the next two songs.
+function pPeek() {
+  const body = $("#peek-body"), d = LY.data;
+  if (pTab === "lyrics" && d) {
+    const k = d.synced ? Math.max(LY.k, 0) : 0;
+    body.replaceChildren(...d.lines.slice(k, k + 2).map((l, j) => h("p", { class: j || !d.synced ? "" : "on", text: l.text })));
+  } else if (pTab === "lyrics" && d === null) body.replaceChildren(h("p", { text: "Loading lyrics…" }));
+  else {
+    const nextUp = P.queue.slice(P.i + 1, P.i + 3);
+    body.replaceChildren(...(nextUp.length ? nextUp.map((t) => pRow(t, { end: null, onclick: () => pOpenSheet("queue") })) : [h("p", { text: "Autoplay picks what comes next." })]));
+  }
+  document.querySelectorAll('#peek [data-sheet]').forEach((b) => b.classList.toggle("on", b.dataset.sheet === pTab));
+}
+
+// Up next: the playing song, then the rest of the queue with remove and a grip to reorder (dragRow).
+function pRenderQueue() {
+  const box = $("#ps-queue");
+  if (psheet.hidden || box.hidden) return;
+  const t = current();
+  if (!t) { box.replaceChildren(pEmpty("queue", "Nothing queued", "Play a song, or use Play next from a song's menu.")); return; }
+  const base = P.i + 1, rest = P.queue.slice(base);
+  const list = h("ol", { class: "p-qrows" });
+  list.append(...rest.map((x, j) => pQueueRow(x, base + j, list, base)));
+  box.replaceChildren(
+    h("div", { class: "p-qcap", text: "Now playing" }),
+    h("div", { class: "p-q cur" }, pArt(t, 80), h("div", { class: "p-t" }, h("b", { class: "p-one", text: t.title }), h("span", { class: "p-one", text: artistsOf(t) })),
+      h("span", { class: "p-ib sp" }, ficon("speaker-high"))),
+    h("div", { class: "p-qcap" }, P.from ? `Next from ${P.from}` : "Up next", h("span", { text: `${rest.length} song${rest.length === 1 ? "" : "s"}` })),
+    list,
+    h("div", { class: "p-qcap", text: "Then Autoplay keeps going with songs like these" }));
+}
+function pQueueRow(t, k, list, base) {
+  const grip = h("button", { class: "p-ib grip", "aria-label": `Reorder ${t.title}` }, icon("dots-six-vertical"));
+  grip.addEventListener("pointerdown", (e) => dragRow(e, grip, k, list, base));
+  grip.addEventListener("keydown", (e) => {
+    const to = e.key === "ArrowUp" ? k - 1 : e.key === "ArrowDown" ? k + 1 : null;
+    if (to == null || to < base) return;
+    e.preventDefault();
+    moveInQueue(k, to);
+  });
+  return h("li", { class: "p-q", "data-k": k },
+    pArt(t, 80),
+    h("button", { class: "p-t", "aria-label": `Play ${t.title}`, onclick: () => { leaveCurrent(); load(k); } },
+      h("b", { class: "p-one", text: t.title }), h("span", { class: "p-one", text: artistsOf(t) })),
+    h("button", { class: "p-ib", "aria-label": `Remove ${t.title}`, onclick: () => removeFromQueue(k) }, icon("x")),
+    grip);
+}
+async function pLoadLikes() {
+  try { (await api("/api/likes")).forEach((t) => t.video_id && LIKED.add(t.video_id)); if (current()) pNow(); } catch { /* best effort */ }
+}
 
 // Cover tint (tokens.md): 16x16 read of the cover, two hue bins by saturation weight, clamped dark.
 const TINT_FALLBACK = ["#1B2427", "#0F1416"], tints = new Map();
@@ -895,6 +1129,7 @@ function start() {
   $("#app").hidden = false;
   route();
   pollBusy();
+  if (PHONE()) pLoadLikes();
 }
 if (TOKEN) api("/api/whoami").then((w) => (w.scope === "owner" ? start() : signOut())).catch(signOut);
 else signOut();
