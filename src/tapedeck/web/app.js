@@ -624,7 +624,7 @@ async function vActivity() {
 }
 async function undo(j) {
   if (!confirm(`Delete the ${j.done} file(s) download #${j.id} added to your library?`)) return;
-  try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${r.removed} file(s)`); vActivity(); }
+  try { const r = await api(`/api/jobs/${j.id}/undo`, { method: "POST" }); toast(`Removed ${r.removed} file(s)`); (PHONE() ? pActivity : vActivity)(); }
   catch (err) { toast(err.message, true); }
 }
 let busyTimer = null;
@@ -750,7 +750,7 @@ function pSec(title, sub, end) {
 }
 function pHead(title) {
   return h("header", { class: "p-head" }, h("h1", { text: title }),
-    h("button", { class: "p-avatar", "aria-label": "Account", onclick: () => (location.hash = "#/system") }, icon("user")));
+    h("button", { class: "p-avatar", "aria-label": "Account", onclick: pOpenAccount }, icon("user")));
 }
 function pSkeleton() {
   const sk = (w, ht, r = 6) => h("i", { class: "p-sk", style: `width:${w}px;height:${ht}px;border-radius:${r}px` });
@@ -893,8 +893,13 @@ function pOpenSheet(tab) {
   $("#ps-close").focus();
 }
 function pCloseSheet(from = 0) { if (!psheet.hidden) slideDown(psheet, from); }
-function pCloseAll() { psheet.hidden = pnp.hidden = true; psheet.style.transform = pnp.style.transform = ""; $("#app").inert = false; }
+function pCloseAll() {
+  psheet.hidden = pnp.hidden = $("#acct").hidden = $("#acct-scrim").hidden = true;
+  psheet.style.transform = pnp.style.transform = $("#acct").style.transform = "";
+  $("#app").inert = false;
+}
 function pEscape() {
+  if (!$("#acct").hidden) { pCloseAccount(); return true; }
   if (!psheet.hidden) { pCloseSheet(); return true; }
   if (!pnp.hidden) { pCloseNow(); return true; }
   return false;
@@ -1390,6 +1395,167 @@ async function pDetail(kind, id) {
   } catch (err) { if (live()) view.replaceChildren(pNav(back), pFailed(`Could not load this ${kind}`, err, () => pDetail(kind, id))); }
 }
 
+// Account sheet: who is signed in, then Activity, Privacy and System, then Sign out. Avatar opens it;
+// the X, the scrim, Escape or a swipe down closes it.
+const when = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "" : `${d.getDate()} ${d.toLocaleString(undefined, { month: "short" })}, ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+const goRow = (ic, title, sub, href, ...end) => h("a", { class: "p-set", href, onclick: () => pCloseAccount() }, icon(ic),
+  h("div", { class: "p-t" }, h("b", { text: title }), sub ? h("span", { text: sub }) : null), ...end, h("i", { class: "ph ph-caret-right p-go" }));
+async function pOpenAccount() {
+  const body = $("#acct-body");
+  body.replaceChildren(pSkeleton());
+  $("#acct-scrim").hidden = false;
+  $("#app").inert = true;
+  slideUp($("#acct"));
+  $("#acct-close").focus();
+  const [who, jobs, st] = await Promise.all(["/api/whoami", "/api/jobs?limit=50", "/api/status"].map((u) => api(u).catch(() => null)));
+  const run = running(jobs || []), done = (jobs || []).filter((j) => j.status === "done").length;
+  const yt = st && st.youtube ? st.youtube.youtube : null;
+  body.replaceChildren(
+    h("div", { class: "p-box" }, h("div", { class: "p-set" }, icon("user-circle"),
+      h("div", { class: "p-t" }, h("b", { text: (who && (who.username || who.account)) || "Signed in" }), h("span", { text: "Signed in to this tapedeck server" })))),
+    h("div", { class: "p-box" },
+      goRow("list-checks", "Activity", run.length ? `${run.length} downloading now` : `${plural(done, "download")} finished, none running`, "#/activity",
+        run.length && run[0].total ? h("span", { class: "p-chip", text: `${run[0].done || 0} of ${run[0].total}` }) : null),
+      goRow("shield-check", "Privacy", "What agents see and what they may do", "#/privacy"),
+      goRow("gear", "System", st ? `tapedeck ${st.version}` : "Status and agent setup", "#/system",
+        yt == null ? null : h("span", { class: `p-chip${yt ? "" : " bad"}`, text: yt ? "YouTube reachable" : "YouTube blocked" }))),
+    h("div", { class: "p-box" }, h("button", { class: "p-set danger", onclick: () => { pCloseAccount(); signOut(); } }, icon("sign-out"), h("div", { class: "p-t" }, h("b", { text: "Sign out" })))));
+}
+function pCloseAccount(from = 0) {
+  if ($("#acct").hidden) return;
+  $("#acct-scrim").hidden = true;
+  slideDown($("#acct"), from);
+  $("#app").inert = false;
+}
+$("#acct-close").addEventListener("click", () => pCloseAccount());
+$("#acct-scrim").addEventListener("click", () => pCloseAccount());
+swipeDown($("#acct-drag"), $("#acct"), pCloseAccount);
+
+// Activity: job rows in two groups. Polls every 3 s while something runs, like the desktop page.
+const pCap = (title, sub) => [h("div", { class: "p-cap2", text: title }), sub ? h("p", { text: sub }) : null];
+function pJobRow(j) {
+  const run = j.status === "queued" || j.status === "running";
+  const ic = run ? icon("arrow-circle-down") : j.status === "failed" ? h("i", { class: "ph fill ph-warning p-bad" }) : j.status === "undone" ? icon("arrow-counter-clockwise") : h("i", { class: "ph fill ph-check-circle p-ok" });
+  const songs = run ? (j.total ? `${j.done || 0} of ${j.total} songs` : j.status === "queued" ? "waiting" : "starting") : plural(j.done || 0, "song");
+  const extra = j.failed ? `, ${j.failed} failed` : j.status === "undone" ? ", undone" : "";
+  return h("div", { class: "p-job", title: j.error || "" }, ic,
+    h("div", { class: "p-t" }, h("b", { class: "p-one", text: j.label || "Download" }),
+      h("span", { text: [j.actor === "agent" ? "An agent" : "You", when(j.created), songs + extra].filter(Boolean).join(" · ") }),
+      run ? h("div", { class: "p-pbar" }, h("i", { style: `width:${j.total ? Math.round(((j.done || 0) / j.total) * 100) : 0}%` })) : null),
+    !run && j.done && j.status !== "undone" ? h("button", { class: "p-undo", onclick: () => undo(j) }, icon("arrow-counter-clockwise"), "Undo") : null);
+}
+async function pActivity() {
+  clearTimeout(activityTimer);
+  const live = fresh(), nav = pNav("#/library", h("button", { class: "p-rb", "aria-label": "Refresh", onclick: pActivity }, icon("arrow-clockwise")));
+  const title = pTitle("Activity", "Downloads into your music folder. Undo removes exactly the files a download added.");
+  if (!view.querySelector(".p-job")) view.replaceChildren(nav, title, pSkeleton());
+  try {
+    const jobs = await api("/api/jobs?limit=50");
+    if (!live()) return;
+    const run = running(jobs), rest = jobs.filter((j) => !run.includes(j));
+    view.classList.add("p-pg");
+    view.replaceChildren(nav, title, ...(jobs.length ? [
+      ...(run.length ? [...pCap("Running"), h("div", { class: "p-box" }, run.map(pJobRow))] : []),
+      ...(rest.length ? [...pCap("Finished"), h("div", { class: "p-box" }, rest.map(pJobRow))] : []),
+    ] : [pEmpty("list-checks", "No downloads yet", "Keep a song, or download an album or a Spotify link, and it shows up here.")]));
+    if (run.length) activityTimer = setTimeout(() => { if (routeName() === "activity" && PHONE()) pActivity(); }, 3000);
+  } catch (err) { if (live()) view.replaceChildren(nav, title, pFailed("Could not load Activity", err, pActivity)); }
+}
+
+// Privacy: rules first, then Add a rule, then what agents may do. Same API calls as the desktop page.
+function pChoose(options, current, onPick) {
+  const m = $("#menu");
+  m.replaceChildren(...options.map(([v, label]) => h("button", { onclick: () => { closeMenu(); onPick(v); } }, v === current ? ficon("check-circle") : h("i", { class: "ph" }), label)));
+  m.hidden = false;
+  m.style.left = m.style.top = "";
+}
+async function pPrivacy() {
+  const live = fresh(), nav = pNav("#/library");
+  const title = pTitle("Privacy", "Agents never see what you hide here, your file paths or your play times.");
+  view.replaceChildren(nav, title, pSkeleton());
+  const [rules, perms] = await Promise.all(["/api/private", "/api/permissions"].map((u) => api(u).catch((err) => err)));
+  if (!live()) return;
+  view.classList.add("p-pg");
+  const parts = [nav, title, ...pCap("Hidden from agents")];
+  if (rules instanceof Error) parts.push(pFailed("Could not load the rules", rules, pPrivacy));
+  else parts.push(h("div", { class: "p-box" }, rules.length ? rules.map((r) => h("div", { class: "p-set" },
+    h("div", { class: "p-t" }, h("b", { class: "p-one", text: r.label || r.key }), h("span", { text: `${r.kind[0].toUpperCase()}${r.kind.slice(1)} · hidden since ${new Date(r.created * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` })),
+    h("button", { class: "p-unhide", onclick: async () => {
+      try { await api(`/api/private/${r.id}`, { method: "DELETE" }); toast(`Agents can see ${r.label || r.key} again`); pPrivacy(); } catch (err) { toast(err.message, true); }
+    } }, "Unhide")))
+    : h("div", { class: "p-set" }, h("div", { class: "p-t" }, h("b", { text: "Nothing hidden" }), h("span", { text: "Hide things from any song's more menu, or add a rule below." })))));
+  let kind = "artist";
+  const hints = { artist: "Artist name", song: "Song id (11 characters)", album: "Album id (MPRE…)" };
+  const key = h("input", { class: "p-inp", type: "text", placeholder: hints.artist, autocapitalize: "none", autocomplete: "off", spellcheck: "false", "aria-label": "Which" });
+  const seg = h("div", { class: "p-seg wide", role: "tablist" }, ["artist", "song", "album"].map((k) => h("button", { type: "button", class: k === kind ? "on" : "", onclick: (e) => {
+    kind = k;
+    seg.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === e.currentTarget));
+    key.placeholder = hints[k];
+  } }, k[0].toUpperCase() + k.slice(1))));
+  parts.push(h("form", { class: "p-box pad", onsubmit: async (e) => {
+    e.preventDefault();
+    const v = key.value.trim();
+    if (!v) return;
+    await hide({ kind, key: v, label: v });
+    pPrivacy();
+  } }, h("h4", { text: "Add a rule" }), seg, key, h("button", { class: "p-btn pri", type: "submit" }, icon("eye-slash"), "Hide from agents")));
+  parts.push(...pCap("What agents may do", "Agents can always search the public catalog."));
+  if (perms instanceof Error) parts.push(pFailed("Could not load the permissions", perms, pPrivacy));
+  else {
+    const save = async (change) => {
+      try { await api("/api/permissions", { method: "PUT", body: change }); toast("Saved"); }
+      catch (err) { toast(err.message, true); pPrivacy(); }
+    };
+    const labels = { library: "See your library", feed: "See your feed and top artists", likes: "See your likes", download: "Start downloads", jobs: "See download activity" };
+    const undoLabels = { off: "Never", own: "Only their own", all: "Any download" };
+    const undoValue = h("span", { class: "p-v sans", text: undoLabels[perms.undo] || perms.undo });
+    parts.push(h("div", { class: "p-box" }, Object.entries(labels).map(([k, label]) => {
+      const sw = h("button", { class: "p-tog", role: "switch", "aria-checked": perms[k] ? "true" : "false", "aria-label": label, onclick: () => {
+        const on = sw.getAttribute("aria-checked") !== "true";
+        sw.setAttribute("aria-checked", String(on));
+        save({ [k]: on });
+      } });
+      return h("div", { class: "p-set", ...tap((e) => { if (e.target !== sw) sw.click(); }) }, h("div", { class: "p-t" }, h("b", { text: label })), sw);
+    }), h("div", { class: "p-set", "data-menu": true, ...tap(() => pChoose(Object.entries(undoLabels), perms.undo, (v) => { perms.undo = v; undoValue.textContent = undoLabels[v]; save({ undo: v }); })) },
+      h("div", { class: "p-t" }, h("b", { text: "Undo downloads" })), undoValue, h("i", { class: "ph ph-caret-right p-go" }))));
+  }
+  view.replaceChildren(...parts.filter(Boolean));
+}
+
+// System: key and value rows, Check YouTube, and the command that connects an agent.
+async function pSystem() {
+  const live = fresh(), check = h("button", { class: "p-txtb", onclick: async () => {
+    check.disabled = true;
+    check.lastChild.textContent = "Checking…";
+    try { const r = await api("/api/check-stream", { method: "POST" }); toast(r.youtube ? "YouTube audio is reachable" : `Blocked: ${r.detail}`, !r.youtube); }
+    catch (err) { toast(err.message, true); }
+    pSystem();
+  } }, icon("arrow-clockwise"), h("span", { text: "Check YouTube" }));
+  const nav = pNav("#/library", check), title = pTitle("System");
+  view.replaceChildren(nav, title, pSkeleton());
+  try {
+    const st = await api("/api/status");
+    if (!live()) return;
+    view.classList.add("p-pg");
+    const yt = st.youtube || {};
+    const kv = (k, v) => h("div", { class: "p-set kv" }, h("div", { class: "p-t" }, h("b", { text: k })), v && v.nodeType ? v : h("span", { class: "p-v", text: v ?? "" }));
+    const cmd = `tapedeck token --show agent\n\nclaude mcp add --transport http \\\n  tapedeck ${location.origin}/mcp \\\n  --header \\\n  "Authorization: Bearer <agent token>"`;
+    view.replaceChildren(nav, title,
+      h("div", { class: "p-box" }, kv("tapedeck", st.version), kv("yt-dlp", st.yt_dlp),
+        kv("YouTube audio", yt.youtube == null ? "not checked yet" : h("span", { class: `p-chip${yt.youtube ? "" : " bad"}`, title: yt.detail || "", text: yt.youtube ? "Reachable" : "Blocked" })),
+        kv("Downloads", st.downloads), kv("Queue", st.queue), kv("Navidrome rescans", st.navidrome ? "on" : "off"),
+        kv("Feed age", st.feed_age == null ? "not built yet" : `${Math.round(st.feed_age / 60)} min`)),
+      h("div", { class: "p-box pad" }, h("h4", {}, icon("robot"), "Connect an agent"),
+        h("p", { text: "Agents connect over MCP with the agent token, so they always get the privacy-filtered view. Never give an agent the owner token." }),
+        h("pre", { class: "p-pre", text: cmd }),
+        h("button", { class: "p-btn", onclick: async () => {
+          // The clipboard API exists only on HTTPS or localhost; on a plain-HTTP LAN address the command is selectable instead.
+          try { await navigator.clipboard.writeText(cmd); toast("Copied the command"); }
+          catch { toast("Copying needs HTTPS here. Press and hold the command to select it.", true); }
+        } }, icon("link"), "Copy command")));
+  } catch (err) { if (live()) view.replaceChildren(nav, title, pFailed("Could not load System", err, pSystem)); }
+}
+
 // Phone router: returns false for a page that still uses the desktop view.
 const LIBRARY_TAB = ["library", "activity", "privacy", "system"];
 function pRoute(name, id) {
@@ -1399,6 +1565,8 @@ function pRoute(name, id) {
     a.classList.toggle("on", on);
     a.querySelector(".ph").classList.toggle("fill", on);
   });
+  view.classList.remove("p-pg");
+  clearTimeout(activityTimer);
   pollBusy();  // the Library badge must also show jobs started elsewhere (an agent, another device)
   $("#tabbar").hidden = name === "search";
   $("#searchbar").hidden = name !== "search";
@@ -1407,6 +1575,7 @@ function pRoute(name, id) {
     discover: () => pDiscover(), search: () => { pSearch(); $("#p-q").focus(); },
     library: () => (sub[id] || pLibrary)(),
     album: () => pDetail("album", id), artist: () => pDetail("artist", id), playlist: () => pDetail("playlist", id),
+    activity: pActivity, privacy: pPrivacy, system: pSystem,
   };
   const fn = views[name] || (name ? null : views.discover);
   if (!fn) return false;

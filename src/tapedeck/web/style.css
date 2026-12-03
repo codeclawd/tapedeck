@@ -205,7 +205,7 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
 @font-face { font-family: "Geist"; src: url("Geist-Medium.woff2") format("woff2"); font-weight: 500; font-display: swap; }
 @font-face { font-family: "Geist"; src: url("Geist-SemiBold.woff2") format("woff2"); font-weight: 600; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url("GeistMono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
-.p-dock, .p-np, .p-full { display: none; }
+.p-dock, .p-np, .p-full, .p-acct, .p-scrim { display: none; }
 
 @media (max-width: 760px) {
   :root {
@@ -376,6 +376,61 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .p-aname { margin-top: 176px; padding: 0 20px; }
   .p-aname small { font-size: 12.5px; font-weight: 500; color: var(--text-2); }
   .p-aname h1 { font: 600 40px/44px "Geist"; letter-spacing: -.04em; }
+
+  /* account sheet over a scrim: where Activity, Privacy, System and Sign out live */
+  .p-scrim { display: block; position: fixed; inset: 0; z-index: 60; background: rgba(4,6,7,.56); }
+  .p-acct { display: block; position: fixed; z-index: 61; left: 0; right: 0; bottom: 0; top: calc(var(--sat) + 150px); border-radius: 24px 24px 0 0; background: var(--solid);
+    border-top: 1px solid var(--line-2); padding: 10px 16px calc(var(--sab) + 16px); overflow-y: auto; overscroll-behavior: contain; }
+  .p-acct .p-grab { position: static; display: block; margin: 0 auto 6px; }
+  .p-acct h3 { height: 44px; display: flex; align-items: center; justify-content: center; margin: 0; font: 600 17px/24px "Geist"; letter-spacing: -.02em; position: relative; }
+  .p-acct h3 button { position: absolute; right: 0; width: 36px; height: 36px; border-radius: 999px; background: var(--fill-2); display: grid; place-items: center; font-size: 16px; }
+  .p-box { border-radius: 14px; background: var(--fill-1); border: 1px solid var(--line); margin-top: 14px; padding: 0 14px; }
+  .p-set { min-height: 56px; display: flex; align-items: center; gap: 13px; border-bottom: 1px solid var(--line); color: var(--text); width: 100%; text-align: left; }
+  .p-set:last-child { border-bottom: 0; }
+  .p-set > .ph:first-child { font-size: 22px; width: 24px; text-align: center; color: var(--text-2); flex: none; }
+  .p-set .p-t { flex: 1; min-width: 0; padding: 9px 0; }
+  .p-set b { display: block; font-weight: 500; font-size: 15px; line-height: 20px; }
+  .p-set .p-t > span { display: block; font-size: 12.5px; line-height: 17px; color: var(--text-2); }
+  .p-set .p-go { font-size: 15px; color: var(--text-2); flex: none; }
+  .p-set.danger b { color: var(--danger); }
+  .p-set.kv { min-height: 44px; }
+  .p-chip { font-size: 12px; line-height: 17px; font-weight: 500; padding: 2px 8px; border-radius: 999px; background: rgba(95,212,168,.13); color: var(--accent); flex: none; white-space: nowrap; }
+  .p-chip.bad { background: rgba(240,118,110,.13); color: var(--danger); }
+  .p-chip.warn { background: rgba(232,180,90,.13); color: var(--warn); }
+
+  /* settings pages: Activity, Privacy, System */
+  .p-pg .p-box { margin: 10px 16px 0; }
+  .p-cap2 { padding: 20px 20px 0; font: 600 17px/24px "Geist"; letter-spacing: -.02em; }
+  .p-cap2 + p { padding: 2px 20px 0; font-size: 13px; line-height: 18px; color: var(--text-2); }
+  .p-box.pad { padding: 14px; }
+  .p-box h4 { margin: 0; font-size: 15px; line-height: 20px; font-weight: 600; letter-spacing: -.01em; display: flex; align-items: center; gap: 6px; }
+  .p-box p { font-size: 12.5px; line-height: 17px; color: var(--text-2); margin-top: 2px; }
+  .p-box .p-btn { margin-top: 10px; width: 100%; flex: none; }
+  .p-tog { width: 44px; height: 26px; border-radius: 999px; background: var(--fill-3); position: relative; flex: none; }
+  .p-tog::after { content: ""; position: absolute; left: 3px; top: 3px; width: 20px; height: 20px; border-radius: 999px; background: #fff; transition: left .14s; }
+  .p-tog[aria-checked="true"] { background: var(--accent); }
+  .p-tog[aria-checked="true"]::after { left: 21px; }
+  .p-v { font: 400 12.5px/17px "Geist Mono", ui-monospace, monospace; color: var(--text-2); text-align: right; min-width: 0; overflow-wrap: anywhere; }
+  .p-v.sans { font-family: "Geist", sans-serif; }
+  .p-unhide { height: 32px; padding: 0 12px; border-radius: 999px; background: var(--fill-2); font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; flex: none; }
+  input.p-inp { display: block; width: 100%; height: 44px; margin-top: 10px; border-radius: 10px; background: var(--fill-1); border: 1px solid var(--line-2); padding: 0 12px;
+    font: 400 16px/20px "Geist", sans-serif; color: var(--text); outline: none; -webkit-appearance: none; appearance: none; }
+  input.p-inp::placeholder { color: var(--text-3); }
+  input.p-inp:focus, input.p-inp:focus-visible { outline: none; border-color: var(--text); box-shadow: 0 0 0 3px rgba(255,255,255,.10); }
+  .p-seg.wide { display: flex; margin-top: 10px; }
+  .p-seg.wide button { flex: 1; justify-content: center; height: 32px; }
+  .p-pre { font: 400 11.5px/18px "Geist Mono", ui-monospace, monospace; color: var(--text); background: rgba(0,0,0,.35); border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 12px; margin: 10px 0 0; white-space: pre-wrap; word-break: break-all; user-select: all; -webkit-user-select: all; }
+  .p-job { padding: 12px 0; border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: center; }
+  .p-job:last-child { border-bottom: 0; }
+  .p-job > .ph { font-size: 22px; width: 24px; text-align: center; flex: none; }
+  .p-job .p-t { flex: 1; min-width: 0; }
+  .p-job b { display: block; font-weight: 500; font-size: 14px; line-height: 20px; }
+  .p-job .p-t > span { display: block; font-size: 12.5px; line-height: 17px; color: var(--text-2); }
+  .p-job .p-pbar { margin-top: 8px; }
+  .p-job .p-undo { height: 32px; padding: 0 12px; border-radius: 999px; background: var(--fill-2); font-size: 13px; font-weight: 500; color: var(--danger); display: inline-flex; align-items: center; gap: 6px; flex: none; }
+  .p-ok { color: var(--accent); }
+  .p-bad { color: var(--danger); }
 
   /* states */
   .p-sk { display: block; flex: none; border-radius: 6px; background: linear-gradient(90deg, rgba(255,255,255,.05), rgba(255,255,255,.11), rgba(255,255,255,.05)); }

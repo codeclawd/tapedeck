@@ -122,6 +122,11 @@
     <div id="ps-queue" class="p-qlist" hidden></div>
     <div class="p-ctl"><input id="ps-seek" class="p-seek" type="range" min="0" max="1000" value="0" aria-label="Seek"><div class="p-times mono"><span id="ps-t-cur">0:00</span><span id="ps-t-dur">0:00</span></div><div class="p-tp"><button id="ps-prev" class="p-ib" aria-label="Previous"><i class="ph fill ph-skip-back"></i></button><button id="ps-toggle" class="p-play" data-toggle aria-label="Play"><i class="ph fill ph-play"></i></button><button id="ps-next" class="p-ib" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button></div></div>
   </section>
+  <div id="acct-scrim" class="p-scrim" hidden></div>
+  <section id="acct" class="p-acct" role="dialog" aria-modal="true" aria-label="Account" hidden>
+    <div id="acct-drag" class="p-drag"><i class="p-grab"></i><h3>Account<button id="acct-close" aria-label="Close account"><i class="ph ph-x"></i></button></h3></div>
+    <div id="acct-body"></div>
+  </section>
   <aside id="queue" class="queue" aria-label="Queue" hidden>
     <div class="queue-head"><h2>Queue</h2><span id="queue-count" class="muted"></span><button id="queue-close" class="icon" title="Close queue" aria-label="Close queue"><i class="ph ph-x"></i></button></div>
     <ol id="queue-list" class="queue-list"></ol>
