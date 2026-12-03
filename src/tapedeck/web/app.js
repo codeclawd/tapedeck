@@ -1345,6 +1345,51 @@ async function pArtists() {
   } catch (err) { if (live()) view.replaceChildren(nav, title, pFailed("Could not load Artists", err, pArtists)); }
 }
 
+// Album, playlist and artist pages: same data as the desktop, phone heroes.
+const minutes = (ts) => Math.round(ts.reduce((n, t) => n + (t.duration || 0), 0) / 60);
+async function pDetail(kind, id) {
+  const live = fresh(), back = "#/discover";
+  view.replaceChildren(pNav(back), pSkeleton());
+  try {
+    const d = await api(`/api/${kind}/${encodeURIComponent(id)}`);
+    if (!live()) return;
+    const tracks = d.tracks || d.songs || [], title = d.title || d.name || "";
+    const from = title, playAt = (k) => playList(tracks, k, from);
+    const menuItem = { kind, title, artists: d.artists || [], album_id: kind === "album" ? id : null, artist_id: kind === "artist" ? id : null, album: kind === "album" ? title : null };
+    const more = h("button", { class: "p-rb", "aria-label": `More for ${title}`, "data-menu": true, onclick: (e) => openMenu(e.currentTarget, menuItem) }, icon("dots-three"));
+    const play = tracks.length ? h("button", { class: "p-btn pri", onclick: () => playAt(0) }, ficon("play"), "Play") : null;
+    const nav = pNav(back, more);
+    if (kind === "artist") {
+      const parts = [h("div", { class: "p-ahero" }, pArt(d, 800)), nav,
+        h("div", { class: "p-aname" }, h("small", { text: "Artist" }), h("h1", { class: "p-one", text: title })),
+        h("div", { class: "p-btns" }, play, h("button", { class: "p-btn", onclick: () => hide({ kind: "artist", key: title, ref: id, label: title }) }, icon("eye-slash"), "Hide from agents"))];
+      if (tracks.length) parts.push(pSec("Top songs"), h("div", { class: "p-rows" }, tracks.slice(0, 3).map((t, k) => pRow(t, { sub: t.album || artistsOf(t), onclick: () => playAt(k) }))));
+      for (const [label, items] of [["Albums", d.albums], ["Singles", d.singles], ["Fans also like", d.related]]) {
+        if (items && items.length) parts.push(pSec(label), h("div", { class: "p-shelf" }, items.map((t) => pCard(t, items, label))));
+      }
+      view.replaceChildren(...parts);
+    } else {
+      const covers = tracks.filter((t) => t.cover).slice(0, 4);
+      const art = kind === "playlist" && covers.length === 4 ? h("div", { class: "p-quad" }, covers.map((t) => pArt(t, 220))) : pArt(d, 500);
+      const count = [plural(tracks.length, "song"), tracks.some((t) => t.duration) ? `${minutes(tracks)} min` : null].filter(Boolean).join(", ");
+      const meta = kind === "album" ? ["Album", d.year, count].filter(Boolean).join(" · ") : ["Playlist", count].join(" · ");
+      const dl = kind === "album" ? h("button", { class: "p-btn", onclick: () => download([{ album_id: id }], title) }, icon("download-simple"), "Download album")
+        : h("button", { class: "p-btn", onclick: () => download([{ playlist_id: id }], title) }, icon("download-simple"), "Download all");
+      const rows = kind === "album"
+        ? tracks.map((t, k) => h("div", { class: "p-tr", "data-vid": t.video_id || "", ...tap(() => playAt(k)) },
+          h("span", { class: "p-no" }, h("span", { text: k + 1 }), ficon("speaker-high")), h("b", { class: "p-one", text: t.title }),
+          h("span", { class: "p-d", text: fmt(t.duration) }), pMore(t)))
+        : tracks.map((t, k) => pRow(t, { onclick: () => playAt(k), end: [h("span", { class: "p-when", text: fmt(t.duration) }), pMore(t)] }));
+      view.replaceChildren(nav,
+        h("div", { class: "p-hero" }, art, h("h1", { class: "p-one", text: title }),
+          kind === "album" && d.artists && d.artists.length ? h("p", {}, h("b", { text: d.artists.join(", ") })) : null, h("p", { text: meta })),
+        h("div", { class: "p-btns" }, play, dl),
+        h("div", { class: "p-rows", style: "padding-top:12px" }, rows.length ? rows : pEmpty("music-notes", "No songs here", "")));
+    }
+    markPlaying();
+  } catch (err) { if (live()) view.replaceChildren(pNav(back), pFailed(`Could not load this ${kind}`, err, () => pDetail(kind, id))); }
+}
+
 // Phone router: returns false for a page that still uses the desktop view.
 const LIBRARY_TAB = ["library", "activity", "privacy", "system"];
 function pRoute(name, id) {
@@ -1361,6 +1406,7 @@ function pRoute(name, id) {
   const views = {
     discover: () => pDiscover(), search: () => { pSearch(); $("#p-q").focus(); },
     library: () => (sub[id] || pLibrary)(),
+    album: () => pDetail("album", id), artist: () => pDetail("artist", id), playlist: () => pDetail("playlist", id),
   };
   const fn = views[name] || (name ? null : views.discover);
   if (!fn) return false;

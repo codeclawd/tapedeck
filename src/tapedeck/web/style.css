@@ -352,6 +352,31 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .p-day { height: 36px; display: flex; align-items: flex-end; padding: 0 20px 6px; font-size: 12.5px; font-weight: 500; color: var(--text-2); }
   .p-when { font: 400 12px/1 "Geist Mono", ui-monospace, monospace; color: var(--text-2); padding-right: 10px; flex: none; }
 
+  /* detail heroes: album and playlist (centred cover), artist (full-bleed photo) */
+  .p-hero { text-align: center; padding: 4px 24px 0; }
+  .p-hero > .p-art, .p-quad { width: 208px; height: 208px; border-radius: 14px; margin: 0 auto; box-shadow: 0 24px 48px rgba(0,0,0,.45), 0 2px 8px rgba(0,0,0,.30); }
+  .p-quad { display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; }
+  .p-quad .p-art { width: 104px; height: 104px; }
+  .p-hero h1 { font: 600 26px/31px "Geist"; letter-spacing: -.035em; margin-top: 16px; }
+  .p-hero p { font-size: 14px; line-height: 20px; color: var(--text-2); }
+  .p-hero p b { color: var(--text); font-weight: 500; }
+  .p-tr { height: 48px; display: flex; align-items: center; gap: 12px; padding: 0 4px 0 12px; cursor: pointer; border-radius: 10px; }
+  .p-tr .p-no { width: 20px; text-align: center; font: 400 12px/1 "Geist Mono", ui-monospace, monospace; color: var(--text-2); flex: none; }
+  .p-tr .p-no .ph { font-size: 15px; color: var(--accent); display: none; }
+  .p-tr.playing .p-no .ph { display: inline-block; }
+  .p-tr.playing .p-no span { display: none; }
+  .p-tr b { flex: 1; min-width: 0; font-weight: 500; }
+  .p-tr .p-d { font: 400 12px/1 "Geist Mono", ui-monospace, monospace; color: var(--text-2); flex: none; }
+  .p-tr .p-ib { width: 36px; }
+  .p-tr.playing b { color: var(--accent); }
+  .p-ahero { position: absolute; left: 0; right: 0; top: 0; height: 330px; }
+  .p-ahero .p-art { width: 100%; height: 100%; }
+  .p-ahero::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(12,14,15,.35) 0%, rgba(12,14,15,0) 30%, rgba(12,14,15,.55) 70%, #0E1114 100%); }
+  .p-ahero ~ * { position: relative; }
+  .p-aname { margin-top: 176px; padding: 0 20px; }
+  .p-aname small { font-size: 12.5px; font-weight: 500; color: var(--text-2); }
+  .p-aname h1 { font: 600 40px/44px "Geist"; letter-spacing: -.04em; }
+
   /* states */
   .p-sk { display: block; flex: none; border-radius: 6px; background: linear-gradient(90deg, rgba(255,255,255,.05), rgba(255,255,255,.11), rgba(255,255,255,.05)); }
   .p-skrow { display: flex; gap: 12px; align-items: center; height: 52px; padding: 0 12px; }
