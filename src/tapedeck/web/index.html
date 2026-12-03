@@ -9,7 +9,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="tapedeck">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>tapedeck</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -62,6 +62,18 @@
         <i class="ph ph-speaker-high"></i><input id="volume" type="range" min="0" max="100" value="90" aria-label="Volume">
       </div>
     </footer>
+    <div id="dock" class="p-dock">
+      <div id="cap" class="p-capsule p-glass" hidden>
+        <button id="cap-open" class="p-open" aria-label="Open Now Playing"><img id="cap-cover" class="p-art" alt=""><span class="p-t"><b id="cap-title" class="p-one"></b><span id="cap-artist" class="p-one"></span></span></button>
+        <button id="cap-toggle" class="p-ib" aria-label="Play"><i class="ph fill ph-play"></i></button>
+        <button id="cap-next" class="p-ib" aria-label="Next"><i class="ph fill ph-skip-forward"></i></button>
+        <div class="p-prog"><i id="cap-prog"></i></div>
+      </div>
+      <div id="tabbar" class="p-bar">
+        <nav class="p-tabs p-glass" aria-label="Sections"><a href="#/discover" data-tab="discover"><i class="ph ph-sparkle"></i>Discover</a><a href="#/library" data-tab="library"><i class="ph ph-music-notes"></i>Library<span id="tab-badge" class="p-bdg" hidden></span></a></nav>
+        <a href="#/search" class="p-round p-glass" aria-label="Search"><i class="ph ph-magnifying-glass"></i></a>
+      </div>
+    </div>
   </div>
   <section id="fs" class="fs" role="dialog" aria-modal="true" aria-label="Full screen player" hidden>
     <img id="fs-art" class="fs-art" alt="" hidden>

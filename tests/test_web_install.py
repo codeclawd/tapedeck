@@ -46,3 +46,20 @@ def test_index_links_manifest_and_touch_icon(client):
     touch = client.get("/apple-touch-icon.png")
     assert touch.status_code == 200
     assert png_size(touch.content) == (180, 180)
+
+
+def test_phone_layout_assets_are_public(client):
+    """The phone layout's fonts, licence and stylesheet load without a login, like the rest of the web UI."""
+    css = client.get("/style.css")
+    assert css.status_code == 200
+    assert "@media (max-width: 760px)" in css.text
+    for font in ("Geist-Regular.woff2", "Geist-Medium.woff2", "Geist-SemiBold.woff2", "GeistMono-Regular.woff2", "phosphor-fill.woff2"):
+        r = client.get("/" + font)
+        assert r.status_code == 200, font
+        assert r.content[:4] == b"wOF2", font
+        assert font in css.text or font in client.get("/icons.css").text, font
+    licence = client.get("/Geist-OFL.txt")
+    assert licence.status_code == 200 and "SIL Open Font License" in licence.text
+    html = client.get("/").text
+    assert 'id="dock"' in html
+    assert '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">' in html

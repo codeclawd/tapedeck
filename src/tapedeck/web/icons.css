@@ -31,3 +31,15 @@
 .ph.ph-queue:before{content:"\e6ac"}
 .ph.ph-arrows-out-simple:before{content:"\e0a6"}
 .ph.ph-dots-six-vertical:before{content:"\eae2"}
+@font-face{font-family:"Phosphor Fill";src:url("phosphor-fill.woff2") format("woff2");font-weight:normal;font-style:normal;font-display:block}
+.ph.fill{font-family:"Phosphor Fill"!important}
+.ph.ph-caret-down:before{content:"\e136"}
+.ph.ph-caret-right:before{content:"\e13a"}
+.ph.ph-arrow-circle-down:before{content:"\e028"}
+.ph.ph-clock-counter-clockwise:before{content:"\e1a0"}
+.ph.ph-microphone-stage:before{content:"\e75c"}
+.ph.ph-x-circle:before{content:"\e4f8"}
+.ph.ph-sign-out:before{content:"\e42a"}
+.ph.ph-user:before{content:"\e4c2"}
+.ph.ph-wifi-high:before{content:"\e4ea"}
+.ph.ph-link:before{content:"\e2e2"}

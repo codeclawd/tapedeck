@@ -39,7 +39,8 @@ const streamUrl = (vid) => `/api/stream/${vid}?t=${encodeURIComponent(TOKEN)}`;
 
 function toast(msg, isError = false) {
   const el = $("#toast");
-  el.textContent = msg;
+  if (PHONE()) el.replaceChildren(ficon(isError ? "warning" : "check-circle"), h("span", { text: msg }));
+  else el.textContent = msg;
   el.classList.toggle("error", isError);
   el.hidden = false;
   clearTimeout(toast.timer);
@@ -78,7 +79,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 
 // ---------- player ----------
 const audio = $("#audio");
-const P = { queue: [], i: -1, sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false };
+const P = { queue: [], i: -1, from: "", sentPlay: false, sentFinish: false, auto: new Set(), fetching: false, playWhenFetched: false };
 const current = () => P.queue[P.i];
 
 function event(track, kind) {
@@ -93,12 +94,14 @@ function leaveCurrent() {
   if (pos < 30) event(t, "skip");  // Spotify's rule: a listen past 30 s is a real listen, never a skip
 }
 
-function playList(tracks, i = 0) {
+// from: what the list is called ("Quick picks", an album title); the phone's Now Playing shows it.
+function playList(tracks, i = 0, from = "") {
   const songs = tracks.filter((t) => t.video_id);
   if (!songs.length) return;
   const start = Math.max(0, songs.indexOf(tracks[i]));
   leaveCurrent();
   P.queue = songs;
+  P.from = from;
   P.auto = new Set();
   P.playWhenFetched = false;
   load(start);
@@ -224,15 +227,17 @@ function renderNow() {
   }
   markPlaying();
   renderQueue();
+  if (PHONE()) pNow();
 }
 function setPlayIcon(playing) {
   for (const b of [$("#toggle"), $("#fs-toggle")]) { b.replaceChildren(icon(playing ? "pause" : "play")); b.title = playing ? "Pause" : "Play"; }
+  for (const b of document.querySelectorAll("[data-toggle]")) { b.replaceChildren(ficon(playing ? "pause" : "play")); b.setAttribute("aria-label", playing ? "Pause" : "Play"); }
 }
 function next() { leaveCurrent(); if (P.i + 1 < P.queue.length) load(P.i + 1); else topUp(true); }
 function prev() { if (audio.currentTime > 4) { audio.currentTime = 0; return; } leaveCurrent(); load(Math.max(0, P.i - 1)); }
 function markPlaying() {
   const vid = current() && current().video_id;
-  document.querySelectorAll("tr[data-vid]").forEach((tr) => tr.classList.toggle("playing", tr.dataset.vid === vid));
+  document.querySelectorAll("tr[data-vid], .p-row[data-vid], .p-card[data-vid], .p-tr[data-vid]").forEach((tr) => tr.classList.toggle("playing", tr.dataset.vid === vid));
 }
 
 audio.addEventListener("playing", () => {
@@ -249,6 +254,7 @@ audio.addEventListener("timeupdate", () => {
     if (!seeking) $(`#${id}seek`).value = d ? Math.round((c / d) * 1000) : 0;
   }
   if (d && c / d >= 0.9 && !P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
+  if (PHONE()) pProgress(c, d);
 });
 audio.addEventListener("ended", () => {
   if (!P.sentFinish) { P.sentFinish = true; event(current(), "finish"); }
@@ -441,8 +447,9 @@ function openMenu(anchor, t) {
   }
   const artist = t.kind === "artist" ? t.title : (t.artists || [])[0];
   if (artist) m.append(item("eye-slash", `Hide ${artist} from agents`, () => hide({ kind: "artist", key: artist, ref: t.artist_id, label: artist })));
-  const r = anchor.getBoundingClientRect();
   m.hidden = false;
+  if (PHONE()) { m.style.left = m.style.top = ""; return; }  // a bottom sheet on the phone (CSS places it)
+  const r = anchor.getBoundingClientRect();
   m.style.left = `${Math.min(r.left, innerWidth - m.offsetWidth - 8)}px`;
   m.style.top = `${Math.min(r.bottom + 4, innerHeight - m.offsetHeight - 8)}px`;
 }
@@ -459,11 +466,11 @@ async function startRadio(t) {
 }
 
 // ---------- building blocks ----------
-function open(t, list) {
+function open(t, list, from) {
   if (t.kind === "album") location.hash = `#/album/${t.album_id}`;
   else if (t.kind === "artist") location.hash = `#/artist/${t.artist_id}`;
   else if (t.kind === "playlist") location.hash = `#/playlist/${t.playlist_id}`;
-  else playList(list, list.indexOf(t));
+  else playList(list, list.indexOf(t), from);
 }
 function card(t, list) {
   const play = t.video_id ? h("button", { class: "play", title: "Play", onclick: (e) => { e.stopPropagation(); open(t, list); } }, icon("play")) : null;
@@ -620,6 +627,8 @@ async function pollBusy() {
     const n = jobs.filter((j) => j.status === "queued" || j.status === "running").length;
     $("#busy").hidden = !n;
     $("#busy").textContent = n;
+    $("#tab-badge").hidden = !n;
+    $("#tab-badge").textContent = n;
     if (n) busyTimer = setTimeout(pollBusy, 4000);
   } catch { /* the badge is best-effort */ }
 }
@@ -686,12 +695,194 @@ async function vSystem() {
   } catch (err) { view.replaceChildren(page("System"), failed(err, vSystem)); }
 }
 
+// ---------- phone layout (below 760 px) ----------
+// The desktop views above stay as they are. On a phone, route() hands each page to a p* view, and the dock
+// (capsule mini player, tab pill, search button) replaces the side nav and the player bar.
+const phoneQuery = matchMedia("(max-width: 760px)");
+const PHONE = () => phoneQuery.matches;
+const ficon = (name) => h("i", { class: `ph fill ph-${name}` });
+document.body.classList.toggle("phone", PHONE());
+phoneQuery.addEventListener("change", () => {
+  document.body.classList.toggle("phone", PHONE());
+  closeMenu();
+  if (PHONE()) pNow();
+  if (!$("#app").hidden) route();
+});
+// A phone view that finishes loading after the user moved on must not draw over the new page.
+let viewSeq = 0;
+const fresh = () => { const n = ++viewSeq; return () => n === viewSeq; };
+
+function pArt(t, size, cls = "") {
+  const src = cover(t, size);
+  if (!src) return h("div", { class: `p-art ${cls}` });
+  const img = h("img", { class: `p-art ${cls}`, src, alt: "", loading: "lazy" });
+  img.addEventListener("error", () => img.replaceWith(h("div", { class: `p-art ${cls}` })));
+  return img;
+}
+function pMore(t) {
+  return h("button", { class: "p-ib", "aria-label": `More for ${t.title}`, "data-menu": true, onclick: (e) => { e.stopPropagation(); openMenu(e.currentTarget, t); } }, icon("dots-three"));
+}
+const tap = (fn) => ({ role: "button", tabindex: 0, onclick: fn, onkeydown: (e) => { if (e.key === "Enter" && e.target === e.currentTarget) fn(e); } });
+// A song row: cover, title, sub line, and a trailing slot (the more button unless `end` is given).
+function pRow(t, { sub, end, onclick, tall = false } = {}) {
+  return h("div", { class: `p-row${tall ? " tall" : ""}`, "data-vid": t.video_id || "", ...tap(onclick || (() => open(t, [t]))) },
+    pArt(t, tall ? 96 : 80, t.kind === "artist" ? "round" : ""),
+    h("div", { class: "p-t" }, h("b", { class: "p-one", text: t.title }), h("span", { class: "p-one", text: sub ?? artistsOf(t) })),
+    end === undefined ? pMore(t) : end);
+}
+function pCard(t, list, from) {
+  const sub = t.kind === "artist" ? "Artist" : t.kind === "playlist" ? (artistsOf(t) || "Playlist") : t.kind === "album" ? (t.year || artistsOf(t) || "Album") : artistsOf(t);
+  return h("div", { class: `p-card ${t.kind}`, "data-vid": t.video_id || "", ...tap(() => open(t, list, from)),
+    oncontextmenu: (e) => { e.preventDefault(); openMenu(e.currentTarget, t); } },
+  pArt(t, 300), h("b", { class: "p-one", text: t.title }), h("span", { class: "p-one", text: String(sub) }));
+}
+function pSec(title, sub, end) {
+  return h("div", { class: "p-sec" }, h("div", {}, h("h2", { text: title }), sub ? h("p", { text: sub }) : null), end);
+}
+function pHead(title) {
+  return h("header", { class: "p-head" }, h("h1", { text: title }),
+    h("button", { class: "p-avatar", "aria-label": "Account", onclick: () => (location.hash = "#/system") }, icon("user")));
+}
+function pSkeleton() {
+  const sk = (w, ht, r = 6) => h("i", { class: "p-sk", style: `width:${w}px;height:${ht}px;border-radius:${r}px` });
+  return h("div", { "aria-busy": "true", "aria-label": "Loading" },
+    h("div", { class: "p-rows" }, [0, 1, 2, 3].map(() => h("div", { class: "p-skrow" }, sk(40, 40, 7), h("div", {}, sk(150, 12), h("div", { style: "height:8px" }), sk(90, 10))))),
+    h("div", { class: "p-skshelf" }, [0, 1, 2].map(() => sk(148, 148, 12))));
+}
+function pEmpty(ic, title, msg, ...extra) {
+  return h("div", { class: "p-mt" }, icon(ic), h("b", { text: title }), msg ? h("p", { text: msg }) : null, ...extra);
+}
+function pFailed(title, err, retry) {
+  return h("div", { class: "p-mt err" }, icon("warning"), h("b", { text: title }), h("p", { text: err.message }),
+    h("button", { class: "p-txtb", onclick: retry }, icon("arrow-clockwise"), "Try again"));
+}
+
+// Discover: Quick picks (Genius's "genius-mix" shelf) as four rows with Play all; every other shelf scrolls sideways.
+async function pDiscover(refresh = false) {
+  const live = fresh(), head = pHead("Discover");
+  view.replaceChildren(head, pSkeleton());
+  try {
+    const feed = await api(`/api/feed${refresh ? "?refresh=1" : ""}`);
+    if (!live()) return;
+    const parts = [head];
+    if (feed.cold_start) parts.push(h("p", { class: "p-intro", text: "Genius learns from what you play here. Until then, these are YouTube Music's shelves, fetched with no account." }));
+    for (const s of feed.shelves) {
+      if (!s.items.length) continue;
+      if (s.id === "genius-mix") {
+        const songs = s.items.filter((t) => t.video_id);
+        parts.push(pSec(s.title, s.subtitle, h("button", { class: "p-pill", onclick: () => playList(songs, 0, s.title) }, ficon("play"), "Play all")),
+          h("div", { class: "p-rows" }, songs.slice(0, 4).map((t, k) => pRow(t, { onclick: () => playList(songs, k, s.title) }))));
+      } else parts.push(pSec(s.title, s.subtitle), h("div", { class: "p-shelf" }, s.items.map((t) => pCard(t, s.items, s.title))));
+    }
+    if (parts.length === 1) parts.push(pEmpty("sparkle", "Nothing here yet", "Discover fills in once YouTube Music answers. Pull down to try again."));
+    view.replaceChildren(...parts);
+    markPlaying();
+  } catch (err) { if (live()) view.replaceChildren(head, pFailed("Could not load Discover", err, () => pDiscover(true))); }
+}
+// Pull to refresh on Discover: from the top of the page, drag down 70 px and let go.
+let pullFrom = null;
+view.addEventListener("touchstart", (e) => { pullFrom = PHONE() && view.scrollTop <= 0 && routeName() === "discover" ? e.touches[0].clientY : null; }, { passive: true });
+view.addEventListener("touchend", (e) => {
+  if (pullFrom != null && view.scrollTop <= 0 && e.changedTouches[0].clientY - pullFrom > 70) pDiscover(true);
+  pullFrom = null;
+}, { passive: true });
+const routeName = () => location.hash.split("/")[1] || "discover";
+
+// Capsule mini player and the cover tint behind every page.
+function pNow() {
+  const t = current();
+  $("#cap").hidden = !t;
+  pTint(t);
+  if (!t) return;
+  $("#cap-title").textContent = t.title;
+  $("#cap-artist").textContent = artistsOf(t);
+  const img = $("#cap-cover");
+  if (t.cover) img.src = cover(t, 120); else img.removeAttribute("src");
+  pProgress(audio.currentTime || 0, audio.duration || 0);
+}
+function pProgress(c, d) {
+  $("#cap-prog").style.width = `${d ? Math.min(100, (c / d) * 100) : 0}%`;
+}
+$("#cap-open").addEventListener("click", openFs);
+$("#cap-toggle").setAttribute("data-toggle", "");
+$("#cap-toggle").addEventListener("click", togglePlay);
+$("#cap-next").addEventListener("click", next);
+
+// Cover tint (tokens.md): 16x16 read of the cover, two hue bins by saturation weight, clamped dark.
+const TINT_FALLBACK = ["#1B2427", "#0F1416"], tints = new Map();
+function pTint(t) {
+  const set = ([a, b]) => { document.documentElement.style.setProperty("--tint-a", a); document.documentElement.style.setProperty("--tint-b", b); };
+  if (!t || !t.cover) return set(TINT_FALLBACK);
+  if (tints.has(t.cover)) return set(tints.get(t.cover));
+  const img = new Image();
+  img.onload = () => {
+    let c = TINT_FALLBACK;
+    try { c = tintOf(img); } catch (e) { /* unreadable cover: keep the fallback */ }
+    tints.set(t.cover, c);
+    if (current() === t) set(c);
+  };
+  img.src = cover(t, 64);
+}
+function rgbToHls(r, g, b) {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2;
+  if (mx === mn) return [0, l, 0];
+  const d = mx - mn, s = l <= 0.5 ? d / (mx + mn) : d / (2 - mx - mn);
+  const hh = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [hh / 6, l, s];
+}
+function hlsToHex(hh, l, s) {
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+  const ch = (x) => { x = (x + 1) % 1; return x < 1 / 6 ? p + (q - p) * 6 * x : x < 0.5 ? q : x < 2 / 3 ? p + (q - p) * (2 / 3 - x) * 6 : p; };
+  const rgb = s ? [ch(hh + 1 / 3), ch(hh), ch(hh - 1 / 3)] : [l, l, l];
+  return { rgb, hex: "#" + rgb.map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("").toUpperCase() };
+}
+function tintOf(img) {
+  const c = document.createElement("canvas");
+  c.width = c.height = 16;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(img, 0, 0, 16, 16);
+  const d = g.getImageData(0, 0, 16, 16).data, px = [];
+  for (let k = 0; k < d.length; k += 4) px.push(rgbToHls(d[k] / 255, d[k + 1] / 255, d[k + 2] / 255));
+  if (px.reduce((n, p) => n + p[2], 0) / px.length < 0.06) return TINT_FALLBACK;  // greyscale cover
+  let keep = px.filter((p) => p[1] >= 0.08 && p[1] <= 0.92);
+  if (keep.length < 0.2 * px.length) keep = px;
+  const bins = new Map();
+  for (const [hh, , s] of keep) { const k = Math.floor(hh * 12) % 12; if (!bins.has(k)) bins.set(k, []); bins.get(k).push([hh, s]); }
+  const weight = (k) => bins.get(k).reduce((n, [, s]) => n + s, 0);
+  const mean = (k) => { const v = bins.get(k), tot = weight(k) || 1; return [v.reduce((n, [hh, s]) => n + hh * s, 0) / tot, weight(k) / v.length]; };
+  const keys = [...bins.keys()], heaviest = (ks) => ks.reduce((a, b) => (weight(b) > weight(a) ? b : a));
+  const a = heaviest(keys), A = mean(a);
+  const far = keys.filter((k) => Math.min(Math.abs(k - a), 12 - Math.abs(k - a)) >= 2);
+  const B = far.length ? mean(heaviest(far)) : A;
+  const lum = ([r, g2, b]) => [r, g2, b].map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((n, v, k) => n + v * [0.2126, 0.7152, 0.0722][k], 0);
+  let L = 0.2;
+  while (L > 0 && lum(hlsToHex(A[0], L, Math.min(A[1], 0.45)).rgb) > 0.05) L -= 0.01;
+  return [hlsToHex(A[0], L, Math.min(A[1], 0.45)).hex, hlsToHex(B[0], 0.08, Math.min(B[1], 0.35)).hex];
+}
+
+// Phone router: returns false for a page that still uses the desktop view.
+const LIBRARY_TAB = ["library", "activity", "privacy", "system"];
+function pRoute(name, id) {
+  const tab = LIBRARY_TAB.includes(name) ? "library" : "discover";
+  document.querySelectorAll("[data-tab]").forEach((a) => {
+    const on = a.dataset.tab === tab;
+    a.classList.toggle("on", on);
+    a.querySelector(".ph").classList.toggle("fill", on);
+  });
+  const views = { discover: () => pDiscover() };
+  const fn = views[name] || (name ? null : views.discover);
+  if (!fn) return false;
+  fn();
+  return true;
+}
+
 // ---------- router ----------
 function route() {
   closeMenu();
   const [, name = "discover", id] = location.hash.split("/");
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));
   view.scrollTop = 0;
+  if (PHONE() && pRoute(name, id)) return;
   ({
     discover: () => vDiscover(), search: vSearch, library: vLibrary, activity: vActivity, privacy: vPrivacy, system: vSystem,
     album: () => vDetail("album", id), artist: () => vDetail("artist", id), playlist: () => vDetail("playlist", id),
