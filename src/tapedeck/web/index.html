@@ -21,6 +21,7 @@
   <div id="login" class="login" hidden>
     <form id="login-form" class="login-card">
       <h1><i class="ph ph-vinyl-record"></i> tapedeck</h1>
+      <p class="p-sub">Sign in to your music server.</p>
       <label for="username">Username</label>
       <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
       <label for="password">Password</label>
@@ -132,6 +133,7 @@
     <ol id="queue-list" class="queue-list"></ol>
   </aside>
   <div id="menu" class="menu" hidden></div>
+  <div id="offline" class="p-offline" role="status" hidden><i class="ph ph-wifi-high"></i>Can't reach your tapedeck server<span>Retrying…</span></div>
   <div id="toast" class="toast" hidden></div>
   <audio id="audio" preload="auto"></audio>
   <script src="app.js"></script>

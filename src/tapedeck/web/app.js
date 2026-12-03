@@ -24,11 +24,15 @@ const artistsOf = (t) => (t.artists || []).join(", ");
 
 // ---------- API ----------
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    ...opts,
-    headers: { Authorization: `Bearer ${TOKEN}`, ...(opts.body ? { "Content-Type": "application/json" } : {}) },
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      ...opts,
+      headers: { Authorization: `Bearer ${TOKEN}`, ...(opts.body ? { "Content-Type": "application/json" } : {}) },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+  } catch (err) { setOffline(true); throw err; }  // the server could not be reached at all
+  setOffline(false);
   if (res.status === 401) { signOut(); throw new Error("Signed out"); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -39,7 +43,10 @@ const streamUrl = (vid) => `/api/stream/${vid}?t=${encodeURIComponent(TOKEN)}`;
 
 function toast(msg, isError = false) {
   const el = $("#toast");
-  if (PHONE()) el.replaceChildren(ficon(isError ? "warning" : "check-circle"), h("span", { text: msg }));
+  if (PHONE()) {
+    el.replaceChildren(ficon(isError ? "warning" : "check-circle"), h("span", { text: msg }));
+    el.classList.toggle("low", pOpen());  // over Now Playing there is no dock: sit at the bottom, clear of the transport
+  }
   else el.textContent = msg;
   el.classList.toggle("error", isError);
   el.hidden = false;
@@ -1555,6 +1562,28 @@ async function pSystem() {
         } }, icon("link"), "Copy command")));
   } catch (err) { if (live()) view.replaceChildren(nav, title, pFailed("Could not load System", err, pSystem)); }
 }
+
+// Offline banner (phone only; hidden by CSS on desktop): shown when a request cannot reach the server or the
+// browser goes offline; /api/health is retried every 5 s, and a page that failed loads again once it answers.
+let healthTimer = null;
+function setOffline(off) {
+  const banner = $("#offline");
+  if (banner.hidden === !off) return;
+  banner.hidden = !off;
+  document.body.classList.toggle("offline", off);  // phone CSS moves the page below the banner
+  clearInterval(healthTimer);
+  if (off && PHONE()) healthTimer = setInterval(checkHealth, 5000);
+}
+async function checkHealth() {
+  try {
+    const r = await fetch("/api/health", { cache: "no-store" });
+    if (!r.ok) return;
+    setOffline(false);
+    if (!$("#app").hidden && view.querySelector(".p-mt.err")) route();
+  } catch { /* still unreachable */ }
+}
+window.addEventListener("offline", () => setOffline(true));
+window.addEventListener("online", checkHealth);
 
 // Phone router: returns false for a page that still uses the desktop view.
 const LIBRARY_TAB = ["library", "activity", "privacy", "system"];

@@ -205,7 +205,7 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
 @font-face { font-family: "Geist"; src: url("Geist-Medium.woff2") format("woff2"); font-weight: 500; font-display: swap; }
 @font-face { font-family: "Geist"; src: url("Geist-SemiBold.woff2") format("woff2"); font-weight: 600; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url("GeistMono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
-.p-dock, .p-np, .p-full, .p-acct, .p-scrim { display: none; }
+.p-dock, .p-np, .p-full, .p-acct, .p-scrim, .p-offline, .login-card .p-sub { display: none; }
 
 @media (max-width: 760px) {
   :root {
@@ -523,9 +523,31 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .p-ctl .p-play { width: 60px; height: 60px; font-size: 25px; }
   .p-ctl .p-tp .p-ib { font-size: 28px; }
 
+  /* login: same form, 48 px fields, 16 px text so iOS does not zoom */
+  .login { position: fixed; inset: 0; display: block; padding: calc(var(--sat) + 96px) 24px 24px; overflow-y: auto; background: linear-gradient(150deg, #1B2427 0%, #0F1416 46%, var(--base) 100%); }
+  .login-card { width: auto; background: none; border: 0; border-radius: 0; padding: 0; display: flex; flex-direction: column; gap: 0; }
+  .login-card h1 { margin: 0; font: 600 28px/32px "Geist"; letter-spacing: -.035em; gap: 10px; }
+  .login-card h1 .ph { font-size: 36px; color: var(--text); }
+  .login-card .p-sub { display: block; margin: 8px 0 0; font-size: 14px; line-height: 20px; color: var(--text-2); }
+  .login-card label { display: block; margin-top: 20px; font-size: 12.5px; line-height: 17px; font-weight: 500; color: var(--text-2); }
+  .login-card input { height: 48px; margin-top: 6px; border-radius: 10px; background: var(--fill-1); border: 1px solid var(--line-2); padding: 0 12px; font: 400 16px/20px "Geist", sans-serif; color: var(--text); }
+  .login-card input:focus, .login-card input:focus-visible { outline: none; border-color: var(--text); box-shadow: 0 0 0 3px rgba(255,255,255,.10); }
+  .login-card .error { order: 4; margin: 12px 0 0; font-size: 13px; line-height: 18px; }
+  .login-card .btn.primary { order: 5; margin-top: 24px; height: 48px; border-radius: 999px; background: var(--text); border-color: var(--text); color: var(--base); font-size: 15px; font-weight: 500; justify-content: center; }
+  .login-card .hint { order: 6; margin-top: 18px; font-size: 12.5px; line-height: 18px; color: var(--text-2); }
+  .login-card .hint code { font: 400 12px/18px "Geist Mono", ui-monospace, monospace; color: var(--text); }
+
+  /* offline banner, pinned under the status bar */
+  .p-offline { display: flex; position: fixed; z-index: 90; left: 16px; right: 16px; top: calc(var(--sat) + 6px); align-items: center; gap: 10px; height: 44px; border-radius: 12px;
+    background: linear-gradient(rgba(232,180,90,.13), rgba(232,180,90,.13)), var(--solid); color: var(--warn); padding: 0 14px; font-size: 13px; font-weight: 500; box-shadow: 0 8px 24px rgba(0,0,0,.4); }
+  body.offline .view { padding-top: calc(var(--sat) + 56px); }
+  .p-offline .ph { font-size: 18px; }
+  .p-offline span { margin-left: auto; color: var(--text-2); font-weight: 400; }
+
   /* toast above the mini player; the more menu as a bottom sheet */
   .toast { display: flex; align-items: center; gap: 10px; left: 16px; right: 16px; transform: none; bottom: calc(150px + max(var(--sab) - 12px, 12px)); min-height: 48px; border-radius: 14px;
     background: var(--solid-2); border: 1px solid var(--line-2); padding: 10px 14px; font-size: 13.5px; font-weight: 500; line-height: 18px; box-shadow: 0 18px 44px rgba(0,0,0,.55), 0 2px 6px rgba(0,0,0,.40); }
+  .toast.low { bottom: calc(var(--sab) + 16px); }
   .toast .ph { font-size: 19px; color: var(--accent); flex: none; }
   .toast.error .ph { color: var(--danger); }
   .menu { z-index: 80; left: 8px; right: 8px; top: auto; bottom: max(var(--sab), 8px); min-width: 0; border-radius: 20px; padding: 8px; background: var(--solid); border: 1px solid var(--line-2); box-shadow: 0 0 0 100vmax rgba(4,6,7,.56); }
