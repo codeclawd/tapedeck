@@ -73,6 +73,10 @@
         <nav class="p-tabs p-glass" aria-label="Sections"><a href="#/discover" data-tab="discover"><i class="ph ph-sparkle"></i>Discover</a><a href="#/library" data-tab="library"><i class="ph ph-music-notes"></i>Library<span id="tab-badge" class="p-bdg" hidden></span></a></nav>
         <a href="#/search" class="p-round p-glass" aria-label="Search"><i class="ph ph-magnifying-glass"></i></a>
       </div>
+      <form id="searchbar" class="p-bar" role="search" hidden>
+        <a href="#/discover" class="p-round p-glass" aria-label="Discover"><i class="ph ph-sparkle"></i></a>
+        <label class="p-field p-glass"><i class="ph ph-magnifying-glass"></i><input id="p-q" type="search" enterkeyhint="search" placeholder="Songs, albums, artists, or a link" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Search"><button type="button" id="p-q-clear" aria-label="Clear search" hidden><i class="ph fill ph-x-circle"></i></button></label>
+      </form>
     </div>
   </div>
   <section id="fs" class="fs" role="dialog" aria-modal="true" aria-label="Full screen player" hidden>

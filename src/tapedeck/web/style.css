@@ -296,6 +296,37 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .p-bdg { position: absolute; top: 5px; left: 50%; margin-left: 8px; min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font: 500 11px/17px "Geist"; text-align: center; }
   .p-avatar .p-bdg { top: -3px; left: auto; right: -3px; margin: 0; }
 
+  /* search: the field sits in the dock, in thumb reach */
+  .p-field { flex: 1; min-width: 0; height: 56px; border-radius: 999px; display: flex; align-items: center; gap: 9px; padding: 0 8px 0 17px; cursor: text; }
+  .p-field > .ph { font-size: 19px; color: var(--text-2); }
+  .p-field input { flex: 1; min-width: 0; height: 40px; border: 0; border-radius: 0; background: none; padding: 0; font: 400 16px/20px "Geist", system-ui, sans-serif; color: var(--text); outline: none; -webkit-appearance: none; appearance: none; caret-color: var(--accent); }
+  .p-field input::placeholder { color: var(--text-3); }
+  .p-field input::-webkit-search-cancel-button { -webkit-appearance: none; display: none; }
+  .p-field button { width: 40px; height: 40px; display: grid; place-items: center; font-size: 19px; color: var(--text-2); flex: none; }
+  .p-dock.typing .p-capsule { display: none; }
+  .p-scopes { display: flex; gap: 8px; padding: 6px 16px 4px; overflow-x: auto; scrollbar-width: none; }
+  .p-scopes::-webkit-scrollbar { display: none; }
+  .p-scopes button { height: 36px; padding: 0 15px; border-radius: 999px; font-size: 13.5px; font-weight: 500; color: var(--text-2); background: var(--fill-1); flex: none; }
+  .p-scopes button.on { background: var(--text); color: var(--base); }
+  .p-ttl { padding: 8px 20px 0; }
+  .p-ttl h1 { font: 600 30px/33px "Geist"; letter-spacing: -.035em; }
+  .p-ttl p { font-size: 13px; line-height: 18px; color: var(--text-2); margin-top: 3px; }
+  .p-link { font-size: 13px; line-height: 18px; color: var(--text-2); font-weight: 500; padding: 12px 0 12px 12px; margin: -12px 0 -12px; }
+  .p-rec { height: 48px; display: flex; align-items: center; gap: 14px; padding: 0 6px 0 20px; font-size: 15px; cursor: pointer; }
+  .p-rec > .ph:first-child { font-size: 19px; color: var(--text-2); }
+  .p-rec b { flex: 1; min-width: 0; font-weight: 400; }
+  .p-rec .p-ib { font-size: 15px; }
+  .p-circles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px 12px; padding: 12px 20px 0; text-align: center; }
+  .p-circles > div { min-width: 0; cursor: pointer; }
+  .p-circles .p-art { width: 100%; height: auto; aspect-ratio: 1; border-radius: 999px; }
+  .p-circles b { display: block; font-weight: 500; font-size: 13px; line-height: 18px; margin-top: 7px; }
+  .p-note { margin: 18px 16px 0; border-radius: 14px; background: var(--fill-1); border: 1px solid var(--line); padding: 12px 14px; display: flex; gap: 12px; align-items: center; font-size: 13px; line-height: 18px; color: var(--text-2); }
+  .p-note .ph { font-size: 22px; color: var(--text); flex: none; }
+  .p-btns { display: flex; gap: 10px; padding: 16px 20px 0; }
+  .p-btn { flex: 1; min-width: 0; height: 44px; border-radius: 999px; background: var(--fill-2); display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 14px; font-weight: 500; white-space: nowrap; }
+  .p-btn.pri { background: var(--text); color: var(--base); }
+  .p-btn .ph { font-size: 17px; }
+
   /* states */
   .p-sk { display: block; flex: none; border-radius: 6px; background: linear-gradient(90deg, rgba(255,255,255,.05), rgba(255,255,255,.11), rgba(255,255,255,.05)); }
   .p-skrow { display: flex; gap: 12px; align-items: center; height: 52px; padding: 0 12px; }

@@ -1094,6 +1094,108 @@ function tintOf(img) {
   return [hlsToHex(A[0], L, Math.min(A[1], 0.45)).hex, hlsToHex(B[0], 0.08, Math.min(B[1], 0.35)).hex];
 }
 
+// Search: the field lives in the dock. Empty field: recent searches (localStorage, last 8), top artists and the Spotify hint.
+// "Top results" uses kind=all (artist first, then album, then songs); the other scopes ask for one kind.
+const PS = { q: "", scope: "all" }, RECENT_KEY = "tapedeck.recent";
+function recentSearches() {
+  try {
+    const r = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    return Array.isArray(r) ? r.filter((x) => typeof x === "string" && x).slice(0, 8) : [];
+  } catch { return []; }
+}
+const saveRecent = (list) => localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 8)));
+function rememberSearch(q) {
+  if (SPOTIFY.test(q)) return;  // a pasted link is an import, not a search to repeat
+  saveRecent([q, ...recentSearches().filter((x) => x.toLowerCase() !== q.toLowerCase())]);
+}
+function pSearchFor(q) {
+  PS.q = q.trim();
+  if (PS.q) rememberSearch(PS.q);
+  pSearch();
+}
+function pSearch() {
+  const live = fresh();
+  $("#p-q").value = PS.q;
+  $("#p-q-clear").hidden = !PS.q;
+  if (PS.q) pResults(live); else pSearchHome(live);
+}
+const artistCovers = new Map();
+function pSearchHome(live) {
+  const r = recentSearches(), artists = h("div", {});
+  const parts = [h("div", { class: "p-ttl", style: "padding-top:2px" }, h("h1", { text: "Search" }))];
+  if (r.length) {
+    parts.push(pSec("Recent", "", h("button", { class: "p-link", onclick: () => { saveRecent([]); pSearch(); } }, "Clear")),
+      h("div", { style: "padding-top:4px" }, r.map((q) => h("div", { class: "p-rec", ...tap(() => pSearchFor(q)) },
+        icon("clock-counter-clockwise"), h("b", { class: "p-one", text: q }),
+        h("button", { class: "p-ib", "aria-label": `Remove ${q} from recent searches`, onclick: (e) => { e.stopPropagation(); saveRecent(recentSearches().filter((x) => x !== q)); pSearch(); } }, icon("x"))))));
+  }
+  parts.push(artists, h("div", { class: "p-note" }, icon("spotify-logo"), h("span", { text: "Paste a public Spotify playlist, album or track link to import it." })));
+  view.replaceChildren(...parts);
+  api("/api/taste").then(async (taste) => {
+    const top = (taste || []).filter((a) => a.artist_id).slice(0, 3);
+    if (!top.length) return;
+    await Promise.all(top.map(async (a) => {
+      if (!artistCovers.has(a.artist_id)) artistCovers.set(a.artist_id, await api(`/api/artist/${encodeURIComponent(a.artist_id)}`).then((d) => d.cover || "").catch(() => ""));
+    }));
+    if (!live()) return;
+    artists.replaceChildren(pSec("Your top artists"), h("div", { class: "p-circles" }, top.map((a) =>
+      h("div", { ...tap(() => (location.hash = `#/artist/${a.artist_id}`)) }, pArt({ cover: artistCovers.get(a.artist_id) }, 240), h("b", { class: "p-one", text: a.name })))));
+  }).catch(() => { /* the top artists are a bonus */ });
+}
+function pResultRow(t) {
+  if (t.video_id) {
+    const own = t.owned ? h("span", { class: "p-ib on", title: "In your library" }, ficon("check-circle"))
+      : h("button", { class: "p-ib", "aria-label": `Download ${t.title}`, onclick: (e) => { e.stopPropagation(); download([{ video_id: t.video_id, title: t.title, artist: artistsOf(t) }]); } }, icon("download-simple"));
+    return pRow(t, { tall: true, sub: ["Song", artistsOf(t), fmt(t.duration)].filter(Boolean).join(" · "), end: [own, pMore(t)], onclick: () => playList([t]) });
+  }
+  const sub = t.kind === "artist" ? "Artist" : t.kind === "album" ? ["Album", artistsOf(t)].filter(Boolean).join(" · ") : ["Playlist", artistsOf(t)].filter(Boolean).join(" · ");
+  return pRow(t, { tall: true, sub, end: h("span", { class: "p-ib" }, icon("caret-right")) });
+}
+async function pResults(live) {
+  const q = PS.q, box = h("div", { class: "p-rows" }, pSkeleton());
+  if (SPOTIFY.test(q)) {
+    view.replaceChildren(box);
+    try {
+      const sp = await api(`/api/spotify?link=${encodeURIComponent(q)}`);
+      if (!live()) return;
+      view.replaceChildren(h("div", { class: "p-ttl" }, h("h1", { class: "p-one", text: sp.name }),
+        h("p", { text: `${sp.tracks.length} songs from Spotify${sp.truncated ? " (its public page lists only the first 100)" : ""}. Each is matched to YouTube Music on the server; songs without a confident match are skipped, never guessed.` })),
+      h("div", { class: "p-btns" }, h("button", { class: "p-btn pri", onclick: () => download([{ spotify: q }], sp.name) }, icon("download-simple"), "Download all")),
+      h("div", { class: "p-rows", style: "padding-top:10px" }, sp.tracks.map((t) => pRow(t, { end: null, onclick: () => {} }))));
+    } catch (err) { if (live()) box.replaceChildren(pFailed("Could not read that Spotify link", err, pSearch)); }
+    return;
+  }
+  const scopes = h("div", { class: "p-scopes", role: "tablist" }, [["all", "Top results"], ["songs", "Songs"], ["albums", "Albums"], ["artists", "Artists"]].map(([k, label]) =>
+    h("button", { class: PS.scope === k ? "on" : "", role: "tab", "aria-selected": PS.scope === k ? "true" : "false", onclick: () => { PS.scope = k; pSearch(); } }, label)));
+  view.replaceChildren(scopes, box);
+  try {
+    const res = await api(`/api/search?q=${encodeURIComponent(q)}&kind=${PS.scope}&limit=30`);
+    if (!live()) return;
+    let items = res;
+    if (PS.scope === "all") {
+      const { songs = [], albums = [], artists = [] } = res || {};
+      items = [artists[0], albums[0], ...songs.slice(0, 5), albums[1], artists[1], ...songs.slice(5), ...albums.slice(2), ...artists.slice(2)].filter(Boolean);
+    }
+    box.replaceChildren(...(items.length ? items.map(pResultRow) : [pEmpty("magnifying-glass", `Nothing found for "${q}"`, "Try another spelling, or paste a Spotify link.")]));
+    markPlaying();
+  } catch (err) { if (live()) box.replaceChildren(pFailed("Search failed", err, pSearch)); }
+}
+$("#searchbar").addEventListener("submit", (e) => { e.preventDefault(); $("#p-q").blur(); pSearchFor($("#p-q").value); });
+$("#p-q").addEventListener("input", () => ($("#p-q-clear").hidden = !$("#p-q").value));
+$("#p-q-clear").addEventListener("click", () => { PS.q = ""; pSearch(); $("#p-q").focus(); });
+$("#p-q").addEventListener("focus", () => $("#dock").classList.add("typing"));
+$("#p-q").addEventListener("blur", () => $("#dock").classList.remove("typing"));
+// Keep the dock (and its search field) above the software keyboard: it shrinks the visual viewport only.
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const place = () => {
+    const gap = PHONE() ? Math.max(0, innerHeight - vv.height - vv.offsetTop) : 0;
+    $("#dock").style.bottom = gap ? `${Math.round(gap)}px` : "";
+  };
+  vv.addEventListener("resize", place);
+  vv.addEventListener("scroll", place);
+}
+
 // Phone router: returns false for a page that still uses the desktop view.
 const LIBRARY_TAB = ["library", "activity", "privacy", "system"];
 function pRoute(name, id) {
@@ -1103,7 +1205,9 @@ function pRoute(name, id) {
     a.classList.toggle("on", on);
     a.querySelector(".ph").classList.toggle("fill", on);
   });
-  const views = { discover: () => pDiscover() };
+  $("#tabbar").hidden = name === "search";
+  $("#searchbar").hidden = name !== "search";
+  const views = { discover: () => pDiscover(), search: () => { pSearch(); $("#p-q").focus(); } };
   const fn = views[name] || (name ? null : views.discover);
   if (!fn) return false;
   fn();
