@@ -450,7 +450,7 @@ function openMenu(anchor, t, extra = []) {
       item("plus", "Add to queue", () => enqueue(t)),
       item("radio", "Start radio", () => startRadio(t)),
       item("heart", t.liked ? "Remove like" : "Like", () => toggleLike(t)),
-      t.owned ? null : item("download-simple", "Download", () => download([{ video_id: t.video_id, title: t.title, artist: artistsOf(t) }])),
+      ...(t.owned ? [] : [item("download-simple", "Download", () => download([{ video_id: t.video_id, title: t.title, artist: artistsOf(t) }]))]),
       h("hr"),
       item("eye-slash", "Hide song from agents", () => hide({ kind: "song", key: t.video_id, label: `${t.title} by ${artistsOf(t)}` })),
     );
@@ -1439,7 +1439,7 @@ $("#acct-scrim").addEventListener("click", () => pCloseAccount());
 swipeDown($("#acct-drag"), $("#acct"), pCloseAccount);
 
 // Activity: job rows in two groups. Polls every 3 s while something runs, like the desktop page.
-const pCap = (title, sub) => [h("div", { class: "p-cap2", text: title }), sub ? h("p", { text: sub }) : null];
+const pCap = (title, sub) => [h("div", { class: "p-cap2", text: title }), ...(sub ? [h("p", { text: sub })] : [])];
 function pJobRow(j) {
   const run = j.status === "queued" || j.status === "running";
   const ic = run ? icon("arrow-circle-down") : j.status === "failed" ? h("i", { class: "ph fill ph-warning p-bad" }) : j.status === "undone" ? icon("arrow-counter-clockwise") : h("i", { class: "ph fill ph-check-circle p-ok" });
