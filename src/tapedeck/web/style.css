@@ -205,7 +205,7 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
 @font-face { font-family: "Geist"; src: url("Geist-Medium.woff2") format("woff2"); font-weight: 500; font-display: swap; }
 @font-face { font-family: "Geist"; src: url("Geist-SemiBold.woff2") format("woff2"); font-weight: 600; font-display: swap; }
 @font-face { font-family: "Geist Mono"; src: url("GeistMono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
-.p-dock, .p-np, .p-full, .p-acct, .p-scrim, .p-offline, .login-card .p-sub { display: none; }
+.p-dock, .p-np, .p-full, .p-acct, .p-scrim, .p-offline, .login-card .p-sub, .login-card .p-run, .toast .p-act { display: none; }
 
 @media (max-width: 760px) {
   :root {
@@ -434,9 +434,13 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
 
   /* states */
   .p-sk { display: block; flex: none; border-radius: 6px; background: linear-gradient(90deg, rgba(255,255,255,.05), rgba(255,255,255,.11), rgba(255,255,255,.05)); }
-  .p-skrow { display: flex; gap: 12px; align-items: center; height: 52px; padding: 0 12px; }
-  .p-skshelf { display: flex; gap: 14px; padding: 12px 20px 0; overflow: hidden; }
-  .p-mt { text-align: center; padding: 40px 24px 8px; }
+  .p-skrow { display: flex; gap: 12px; align-items: center; height: 48px; }
+  .p-skshelf { display: flex; gap: 12px; padding-top: 8px; overflow: hidden; }
+  .p-skshelf .p-sk { flex: 1; width: auto !important; height: 84px !important; }
+  /* loading, empty and error each sit in a bordered card (target states.png) */
+  .p-skel, .p-mt { margin: 16px 16px 0; border-radius: 14px; border: 1px solid var(--line); background: var(--panel); }
+  .p-skel { padding: 12px 14px; }
+  .p-mt { text-align: center; padding: 20px 24px; }
   .p-mt > .ph { font-size: 28px; color: var(--text-2); }
   .p-mt b { display: block; font-weight: 600; font-size: 15px; line-height: 20px; margin-top: 6px; }
   .p-mt p { font-size: 13px; line-height: 18px; color: var(--text-2); margin-top: 2px; }
@@ -495,7 +499,7 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .p-mh .p-t span { display: block; font-size: 13px; line-height: 18px; color: var(--text-2); }
   .p-mh .p-ib { width: 44px; height: 44px; font-size: 22px; color: var(--text); }
   .p-full > .p-seg { margin: 14px 20px 0; }
-  .p-biglyr { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; margin-top: 6px; padding: 30px 24px 60px;
+  .p-biglyr { position: relative; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; margin-top: 6px; padding: 30px 24px 60px;
     -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 12%, #000 80%, transparent 100%); mask-image: linear-gradient(180deg, transparent 0, #000 12%, #000 80%, transparent 100%); }
   .p-biglyr::-webkit-scrollbar { display: none; }
   .p-biglyr p { font: 600 28px/34px "Geist"; letter-spacing: -.03em; color: var(--text-3); margin: 0 0 18px; cursor: pointer; }
@@ -535,6 +539,7 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .login-card .error { order: 4; margin: 12px 0 0; font-size: 13px; line-height: 18px; }
   .login-card .btn.primary { order: 5; margin-top: 24px; height: 48px; border-radius: 999px; background: var(--text); border-color: var(--text); color: var(--base); font-size: 15px; font-weight: 500; justify-content: center; }
   .login-card .hint { order: 6; margin-top: 18px; font-size: 12.5px; line-height: 18px; color: var(--text-2); }
+  .login-card .hint .p-run { display: inline; }
   .login-card .hint code { font: 400 12px/18px "Geist Mono", ui-monospace, monospace; color: var(--text); }
 
   /* offline banner, pinned under the status bar */
@@ -550,6 +555,7 @@ html.ios .fs-vol { display: none; }  /* iOS ignores audio.volume */
   .toast.low { bottom: calc(var(--sab) + 16px); }
   .toast .ph { font-size: 19px; color: var(--accent); flex: none; }
   .toast.error .ph { color: var(--danger); }
+  .toast .p-act { display: inline-flex; align-items: center; margin: -2px -6px -2px auto; height: 32px; padding: 0 12px; border-radius: 999px; background: var(--fill-2); font-size: 13px; font-weight: 500; color: var(--text); flex: none; }
   .menu { z-index: 80; left: 8px; right: 8px; top: auto; bottom: max(var(--sab), 8px); min-width: 0; border-radius: 20px; padding: 8px; background: var(--solid); border: 1px solid var(--line-2); box-shadow: 0 0 0 100vmax rgba(4,6,7,.56); }
   .menu button { min-height: 48px; padding: 0 12px; border-radius: 12px; font-size: 15px; gap: 14px; }
   .menu button .ph { font-size: 20px; color: var(--text-2); }

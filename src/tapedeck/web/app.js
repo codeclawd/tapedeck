@@ -41,10 +41,11 @@ async function api(path, opts = {}) {
 const cover = (t, s = 300) => (t && t.cover ? `/api/cover?s=${s}&t=${encodeURIComponent(TOKEN)}&u=${encodeURIComponent(t.cover)}` : "");
 const streamUrl = (vid) => `/api/stream/${vid}?t=${encodeURIComponent(TOKEN)}`;
 
-function toast(msg, isError = false) {
+function toast(msg, isError = false, action = null) {
   const el = $("#toast");
   if (PHONE()) {
-    el.replaceChildren(ficon(isError ? "warning" : "check-circle"), h("span", { text: msg }));
+    el.replaceChildren(ficon(isError ? "warning" : "check-circle"), h("span", { text: msg }),
+      ...(action ? [h("button", { class: "p-act", type: "button", onclick: () => { el.hidden = true; action.fn(); } }, action.label)] : []));
     el.classList.toggle("low", pOpen());  // over Now Playing there is no dock: sit at the bottom, clear of the transport
   }
   else el.textContent = msg;
@@ -204,7 +205,10 @@ function load(i, autoplay = true) {
   if (autoplay) {
     const upNext = P.queue.slice(i + 1, i + 3).map((x) => x.video_id).filter(Boolean);
     if (upNext.length) api("/api/prefetch", { method: "POST", body: { video_ids: upNext } }).catch(() => {});
-    audio.play().catch((err) => toast(`Can't play: ${err.message}`, true));
+    audio.play().catch((err) => {
+      if (!PHONE()) toast(`Can't play: ${err.message}`, true);
+      else if (err.name !== "AbortError") toast(plainError(err), true);  // AbortError: a newer load replaced this one
+    });
   } else setPlayIcon(false);
   renderNow();
   if (autoplay && P.queue.length - 1 - P.i <= 2) topUp();
@@ -421,7 +425,7 @@ function toggleLike(t) {
   event(t, t.liked ? "like" : "unlike");
   if (PHONE() && t === current()) pNow();
   if (t === current()) { $("#np-like").classList.toggle("on", t.liked); $("#fs-like").classList.toggle("on", t.liked); }
-  toast(t.liked ? `Liked ${t.title}` : `Removed like from ${t.title}`);
+  toast(t.liked ? `Liked ${t.title}` : `Removed like from ${t.title}`, false, { label: "Undo", fn: () => toggleLike(t) });
 }
 
 // ---------- actions ----------
@@ -761,15 +765,21 @@ function pHead(title) {
 }
 function pSkeleton() {
   const sk = (w, ht, r = 6) => h("i", { class: "p-sk", style: `width:${w}px;height:${ht}px;border-radius:${r}px` });
-  return h("div", { "aria-busy": "true", "aria-label": "Loading" },
-    h("div", { class: "p-rows" }, [0, 1, 2, 3].map(() => h("div", { class: "p-skrow" }, sk(40, 40, 7), h("div", {}, sk(150, 12), h("div", { style: "height:8px" }), sk(90, 10))))),
+  return h("div", { class: "p-skel", "aria-busy": "true", "aria-label": "Loading" },
+    h("div", {}, [0, 1, 2, 3].map(() => h("div", { class: "p-skrow" }, sk(40, 40, 7), h("div", {}, sk(150, 12), h("div", { style: "height:8px" }), sk(90, 10))))),
     h("div", { class: "p-skshelf" }, [0, 1, 2].map(() => sk(148, 148, 12))));
 }
 function pEmpty(ic, title, msg, ...extra) {
   return h("div", { class: "p-mt" }, icon(ic), h("b", { text: title }), msg ? h("p", { text: msg }) : null, ...extra);
 }
+// Browser errors carry engine wording ("Failed to fetch", "The request is not allowed by the user agent…"); say what to do instead.
+function plainError(err) {
+  if (err && err.name === "NotAllowedError") return "Tap play to start";
+  if (err instanceof TypeError) return "Can't reach your tapedeck server";
+  return err ? err.message : "";
+}
 function pFailed(title, err, retry) {
-  return h("div", { class: "p-mt err" }, icon("warning"), h("b", { text: title }), h("p", { text: err.message }),
+  return h("div", { class: "p-mt err" }, icon("warning"), h("b", { text: title }), h("p", { text: plainError(err) }),
     h("button", { class: "p-txtb", onclick: retry }, icon("arrow-clockwise"), "Try again"));
 }
 
