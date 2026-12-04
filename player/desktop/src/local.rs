@@ -1,0 +1,1112 @@
+//! The local server: unpack the bundled runtime outside the app, run it as a per-user launchd agent,
+//! check it, and remove it again. Nothing durable points into the app bundle (it can be translocated).
+//!
+//! Files (the server's own defaults, so a later CLI install shares them):
+//!   ~/Library/Application Support/Tapedeck/{mode.json, runtime/<build>-<arch>/, runtime/current -> <build>-<arch>}
+//!   ~/Library/LaunchAgents/com.tapedeck.app.server.plist
+//!   ~/Library/Logs/Tapedeck/server.log
+//!   ~/.config/tapedeck/env (0600), ~/.local/share/tapedeck (or TAPEDECK_DATA)
+use std::ffi::CString;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use std::{fmt, fs};
+use tapedeck_ui::{Session, SessionStore};
+
+pub const LABEL: &str = "com.tapedeck.app.server";
+pub const BUNDLE_ID: &str = "com.tapedeck.player";
+pub const PORT: u16 = 4540;
+/// The app always talks to the server over loopback; phones use the LAN address.
+pub const LOCAL_BASE: &str = "http://127.0.0.1:4540";
+/// Child env names that make the CLI treat the caller as an agent (`cli.py` `scope()`).
+const AGENT_VARS: [&str; 3] = ["CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortState {
+    Free,
+    Tapedeck,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalError {
+    Io(String),
+    /// The unpacked runtime failed its import check; nothing was switched.
+    Runtime(String),
+    Tokens(String),
+    /// `launchctl` refused; `disabled` is true when the user switched the item off in Login Items.
+    Launchd { disabled: bool, msg: String },
+    NotHealthy,
+    /// `TAPEDECK_DATA` is, or holds, the home folder or the music library, so it is not moved to the Trash.
+    UnsafeData(String),
+}
+
+impl fmt::Display for LocalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LocalError::Io(m) => write!(f, "file error: {m}"),
+            LocalError::Runtime(m) => write!(f, "runtime check failed: {m}"),
+            LocalError::Tokens(m) => write!(f, "token setup failed: {m}"),
+            LocalError::Launchd { msg, .. } => write!(f, "launchctl: {msg}"),
+            LocalError::NotHealthy => write!(f, "the server did not answer"),
+            LocalError::UnsafeData(d) => {
+                write!(f, "its data folder {d} is or holds your home folder or music folder, so nothing was removed")
+            }
+        }
+    }
+}
+
+impl From<io::Error> for LocalError {
+    fn from(e: io::Error) -> Self {
+        LocalError::Io(e.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub support: PathBuf,
+    /// `…/runtime/current`
+    pub runtime: PathBuf,
+    pub plist: PathBuf,
+    pub log: PathBuf,
+    pub env: PathBuf,
+    /// The server's data folder (`~/.local/share/tapedeck` unless the env file sets `TAPEDECK_DATA`).
+    pub data: PathBuf,
+}
+
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn paths(home: &Path) -> Paths {
+    let support = home.join("Library/Application Support/Tapedeck");
+    Paths {
+        runtime: support.join("runtime/current"),
+        support,
+        plist: home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
+        log: home.join("Library/Logs/Tapedeck/server.log"),
+        env: home.join(".config/tapedeck/env"),
+        data: home.join(".local/share/tapedeck"),
+    }
+}
+
+fn mode_file(p: &Paths) -> PathBuf {
+    p.support.join("mode.json")
+}
+
+pub fn read_mode(p: &Paths) -> Option<Mode> {
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(mode_file(p)).ok()?).ok()?;
+    match v["mode"].as_str()? {
+        "local" => Some(Mode::Local),
+        "remote" => Some(Mode::Remote),
+        _ => None,
+    }
+}
+
+pub fn write_mode(p: &Paths, m: Mode) -> io::Result<()> {
+    fs::create_dir_all(&p.support)?;
+    let s = match m {
+        Mode::Local => "local",
+        Mode::Remote => "remote",
+    };
+    fs::write(mode_file(p), format!("{{\"mode\":\"{s}\"}}\n"))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The launchd agent. Binds 0.0.0.0 so phones on the same Wi-Fi can reach it (owner decision 2026-12-03);
+/// every /api path except health and login, and /mcp, still needs a token.
+pub fn agent_plist(p: &Paths) -> String {
+    let rt = xml_escape(&p.runtime.to_string_lossy());
+    let support = xml_escape(&p.support.to_string_lossy());
+    let log = xml_escape(&p.log.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>AssociatedBundleIdentifiers</key><string>{BUNDLE_ID}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{rt}/bin/python3</string>
+    <string>-I</string>
+    <string>-c</string>
+    <string>from tapedeck.cli import main; main(["serve", "--host", "0.0.0.0", "--port", "{PORT}"])</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>{rt}/bin:/usr/bin:/bin</string>
+    <key>SSL_CERT_FILE</key><string>{rt}/lib/python3.13/site-packages/certifi/cacert.pem</string>
+  </dict>
+  <key>WorkingDirectory</key><string>{support}</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+fn env_value<'a>(env_text: &'a str, key: &str) -> Option<&'a str> {
+    env_text.lines().filter(|l| !l.trim_start().starts_with('#')).find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim().trim_start_matches("export ").trim() == key).then(|| v.trim().trim_matches(|c| c == '"' || c == '\''))
+    })
+}
+
+/// Keeps every existing line byte for byte; adds `TAPEDECK_LIBRARY` only when it is missing.
+pub fn merge_env(existing: Option<&str>, library: &Path) -> String {
+    let mut out = existing.unwrap_or("").to_owned();
+    if env_value(&out, "TAPEDECK_LIBRARY").is_some_and(|v| !v.is_empty()) {
+        return out;
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("TAPEDECK_LIBRARY={}\n", library.to_string_lossy()));
+    out
+}
+
+pub fn library_of(env_text: &str) -> Option<PathBuf> {
+    env_value(env_text, "TAPEDECK_LIBRARY").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The runtime archive and its runtime.json in `Contents/Resources` for a CPU (`std::env::consts::ARCH`).
+/// The universal app carries one runtime per CPU; build-dmg.sh names them `runtime-arm64.*` and `runtime-x86_64.*`.
+pub fn runtime_files(resources: &Path, arch: &str) -> Option<(PathBuf, PathBuf)> {
+    let name = match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        _ => return None,
+    };
+    Some((resources.join(format!("runtime-{name}.tar.xz")), resources.join(format!("runtime-{name}.json"))))
+}
+
+/// `<build>-<arch>`: the installed runtime's folder name and the stamp `needs_runtime_update` compares, so a Mac that
+/// changes CPU (a Migration Assistant move from Intel to Apple silicon) unpacks its own runtime again.
+pub fn runtime_stamp(runtime_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(runtime_json).ok()?;
+    let build = v["build"].as_str().filter(|b| !b.is_empty())?;
+    let arch = v["arch"].as_str().filter(|a| !a.is_empty())?;
+    Some(format!("{build}-{arch}"))
+}
+
+/// Shown to Intel Macs only (owner decision 2026-12-03): the x86_64 runtime carries cryptography 48.0.1.
+pub const INTEL_NOTE: &str = "Intel Mac note: newer versions of a security library that Tapedeck uses (cryptography) no longer support Intel Macs, so this copy uses version 48.0.1. That version has known security advisories. Your music and server stay on your own network, but on an Apple Silicon Mac Tapedeck uses the current version.";
+
+/// `installed`: the unpacked runtime's RUNTIME.json; `cpu`: `std::env::consts::ARCH`. Either one being x86_64 shows
+/// the note, so a runtime/CPU mismatch cannot hide it.
+pub fn intel_note(installed: Option<&str>, cpu: &str) -> Option<&'static str> {
+    let runtime_arch = installed
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|v| v["arch"].as_str().map(str::to_owned));
+    (cpu == "x86_64" || runtime_arch.as_deref() == Some("x86_64")).then_some(INTEL_NOTE)
+}
+
+/// True when nothing is installed, or the bundled runtime is a different build or for a different CPU.
+pub fn needs_runtime_update(bundled: &str, installed: Option<&str>) -> bool {
+    match (runtime_stamp(bundled), installed.and_then(runtime_stamp)) {
+        (Some(b), Some(i)) => b != i,
+        _ => true,
+    }
+}
+
+pub fn owner_token(env_text: &str) -> Option<String> {
+    env_value(env_text, "TAPEDECK_OWNER_TOKEN").filter(|v| !v.is_empty()).map(str::to_owned)
+}
+
+/// Write the env file (0600, folder 0700) after merging in the library folder.
+pub fn write_env(p: &Paths, library: &Path) -> Result<(), LocalError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let existing = fs::read_to_string(&p.env).ok();
+    let text = merge_env(existing.as_deref(), library);
+    if let Some(dir) = p.env.parent() {
+        fs::create_dir_all(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    if existing.as_deref() != Some(text.as_str()) {
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p.env)?;
+        f.write_all(text.as_bytes())?;
+    }
+    fs::set_permissions(&p.env, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn runtime_root(p: &Paths) -> PathBuf {
+    p.support.join("runtime")
+}
+
+/// The build folder `runtime/current` points at.
+pub fn current_build(p: &Paths) -> Option<String> {
+    fs::read_link(&p.runtime).ok()?.file_name()?.to_str().map(str::to_owned)
+}
+
+/// Point `runtime/current` at `build` in one rename, so the agent never sees a missing link.
+pub fn point_current(p: &Paths, build: &str) -> Result<(), LocalError> {
+    let next = runtime_root(p).join("current.next");
+    if fs::symlink_metadata(&next).is_ok() {
+        fs::remove_file(&next)?; // our own temporary link, never user data
+    }
+    std::os::unix::fs::symlink(build, &next)?;
+    fs::rename(&next, &p.runtime)?;
+    Ok(())
+}
+
+fn strip_quarantine(path: &Path) {
+    // `/usr/bin/tar` copies the archive's quarantine onto every file and the target folder (U0, 2026-12-03).
+    if let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) {
+        // SAFETY: both arguments are valid NUL-terminated strings for the call's duration.
+        unsafe { libc::removexattr(c.as_ptr(), c"com.apple.quarantine".as_ptr(), libc::XATTR_NOFOLLOW) };
+    }
+    if let Ok(md) = fs::symlink_metadata(path)
+        && md.is_dir()
+        && let Ok(rd) = fs::read_dir(path)
+    {
+        for e in rd.flatten() {
+            strip_quarantine(&e.path());
+        }
+    }
+}
+
+fn has_quarantine(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else { return false };
+    // SAFETY: a null buffer with size 0 only asks for the attribute's length.
+    let n = unsafe {
+        libc::getxattr(c.as_ptr(), c"com.apple.quarantine".as_ptr(), std::ptr::null_mut(), 0, 0, libc::XATTR_NOFOLLOW)
+    };
+    n >= 0
+}
+
+fn quarantined_anywhere(path: &Path) -> bool {
+    if has_quarantine(path) {
+        return true;
+    }
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && fs::read_dir(path).is_ok_and(|rd| rd.flatten().any(|e| quarantined_anywhere(&e.path())))
+}
+
+fn python(runtime: &Path) -> Command {
+    let mut c = Command::new(runtime.join("bin/python3"));
+    for v in AGENT_VARS {
+        c.env_remove(v);
+    }
+    c
+}
+
+fn to_trash(path: &Path) -> Result<(), LocalError> {
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+    let mut ctx = trash::TrashContext::default();
+    ctx.set_delete_method(DeleteMethod::NsFileManager);
+    ctx.delete(path).map_err(|e| LocalError::Io(format!("{}: {e}", path.display())))
+}
+
+/// Unpack the runtime for `arch` (`std::env::consts::ARCH`) into `runtime/<build>-<arch>`, check it, stop the old
+/// server, switch `current`, and keep only the previous build. The old server keeps running if the new runtime fails
+/// its check.
+pub fn install_runtime(bundle_resources: &Path, p: &Paths, arch: &str) -> Result<(), LocalError> {
+    let (archive, meta) = runtime_files(bundle_resources, arch)
+        .ok_or_else(|| LocalError::Io(format!("this copy of Tapedeck has no server for {arch} Macs")))?;
+    let meta = fs::read_to_string(meta)?;
+    let build = runtime_stamp(&meta).ok_or_else(|| LocalError::Runtime("runtime json has no build or arch".into()))?;
+    let root = runtime_root(p);
+    fs::create_dir_all(&root)?;
+    let partial = root.join(format!("{build}.partial"));
+    to_trash(&partial)?;
+    fs::create_dir_all(&partial)?;
+    let out = Command::new("/usr/bin/tar")
+        .arg("-xJf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&partial)
+        .output()?;
+    if !out.status.success() {
+        let _ = to_trash(&partial);
+        return Err(LocalError::Io(format!("tar: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    strip_quarantine(&partial);
+    if quarantined_anywhere(&partial) {
+        let _ = to_trash(&partial);
+        return Err(LocalError::Io("could not remove quarantine from the runtime".into()));
+    }
+    let smoke = python(&partial).args(["-I", "-c", "import tapedeck.server"]).output()?;
+    if !smoke.status.success() {
+        let _ = to_trash(&partial);
+        let err = String::from_utf8_lossy(&smoke.stderr);
+        return Err(LocalError::Runtime(err.lines().last().unwrap_or("import failed").to_owned()));
+    }
+    let dest = root.join(&build);
+    let previous = current_build(p);
+    if previous.as_deref() != Some(build.as_str()) {
+        to_trash(&dest)?;
+    }
+    // The server must not run from files that are being replaced (it would keep a deleted certifi path).
+    bootout_and_wait(p)?;
+    if previous.as_deref() == Some(build.as_str()) {
+        to_trash(&dest)?;
+    }
+    fs::rename(&partial, &dest)?;
+    point_current(p, &build)?;
+    for e in fs::read_dir(&root)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let keep = name == "current" || name == build || Some(&name) == previous.as_ref();
+        if !keep {
+            to_trash(&e.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs `tapedeck token --init` with the runtime: adds missing tokens to the env file, never prints them.
+pub fn init_tokens(p: &Paths) -> Result<(), LocalError> {
+    let out = python(&p.runtime)
+        .args(["-I", "-c", "from tapedeck.cli import main; main(['token','--init'])"])
+        .output()?;
+    if !out.status.success() {
+        return Err(LocalError::Tokens(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
+    }
+    let text = fs::read_to_string(&p.env)?;
+    if owner_token(&text).is_none() {
+        return Err(LocalError::Tokens("no owner token in the env file".into()));
+    }
+    Ok(())
+}
+
+fn uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+fn launchctl(args: &[&str]) -> io::Result<std::process::Output> {
+    Command::new("/bin/launchctl").args(args).output()
+}
+
+fn service() -> String {
+    format!("gui/{}/{LABEL}", uid())
+}
+
+pub fn is_loaded() -> bool {
+    launchctl(&["print", &service()]).is_ok_and(|o| o.status.success())
+}
+
+/// True when the user switched the background item off in System Settings → General → Login Items.
+pub fn is_disabled() -> bool {
+    let Ok(o) = launchctl(&["print-disabled", &format!("gui/{}", uid())]) else { return false };
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .any(|l| l.contains(&format!("\"{LABEL}\"")) && (l.contains("disabled") || l.contains("true")) && !l.contains("enabled"))
+}
+
+pub fn bootout_and_wait(_p: &Paths) -> Result<(), LocalError> {
+    if !is_loaded() {
+        return Ok(());
+    }
+    let _ = launchctl(&["bootout", &service()]);
+    // `bootout` returns before the job is gone; bootstrapping too early fails with exit 5.
+    let start = Instant::now();
+    while is_loaded() {
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err(LocalError::Launchd { disabled: false, msg: "the old server did not stop within 30 s".into() });
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+pub fn bootstrap(p: &Paths) -> Result<(), LocalError> {
+    use std::os::unix::fs::PermissionsExt;
+    bootout_and_wait(p)?;
+    if let Some(dir) = p.plist.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if let Some(dir) = p.log.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&p.plist, agent_plist(p))?;
+    fs::set_permissions(&p.plist, fs::Permissions::from_mode(0o644))?;
+    let o = launchctl(&["bootstrap", &format!("gui/{}", uid()), &p.plist.to_string_lossy()])?;
+    if o.status.success() {
+        return Ok(());
+    }
+    Err(LocalError::Launchd {
+        disabled: is_disabled(),
+        msg: format!("bootstrap exit {:?}: {}", o.status.code(), String::from_utf8_lossy(&o.stderr).trim()),
+    })
+}
+
+pub fn restart() -> Result<(), LocalError> {
+    let o = launchctl(&["kickstart", "-k", &service()])?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(LocalError::Launchd { disabled: is_disabled(), msg: String::from_utf8_lossy(&o.stderr).trim().to_owned() })
+    }
+}
+
+/// One small HTTP/1.0 request over loopback. `None` when nothing answers.
+fn http_get(addr: SocketAddr, path: &str, token: Option<&str>) -> Option<(u16, String)> {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    s.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    write!(s, "GET {path} HTTP/1.0\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n").ok()?;
+    let mut buf = Vec::new();
+    s.take(1 << 20).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let code = head.split_whitespace().nth(1)?.parse().ok()?;
+    Some((code, body.to_owned()))
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+fn is_tapedeck_health(port: u16) -> bool {
+    http_get(loopback(port), "/api/health", None).is_some_and(|(code, body)| {
+        code == 200
+            && serde_json::from_str::<serde_json::Value>(&body).is_ok_and(|v| v["name"].as_str() == Some("tapedeck"))
+    })
+}
+
+/// A process listening on a TCP port, as `lsof -F pu` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listener {
+    pub pid: i32,
+    pub uid: u32,
+}
+
+fn parse_lsof(out: &str) -> Vec<Listener> {
+    let mut found = Vec::new();
+    let mut pid = None;
+    for l in out.lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.parse().ok();
+        } else if let (Some(u), Some(pid)) = (l.strip_prefix('u'), pid) {
+            if let Ok(uid) = u.parse() {
+                found.push(Listener { pid, uid });
+            }
+        }
+    }
+    found
+}
+
+/// Who listens on `port`. Run as a normal user, `lsof` only sees this user's processes, so a listener owned by
+/// another account shows up as nothing at all. (libc has `proc_pidfdinfo` but no `socket_fdinfo` to read it with.)
+fn listeners(port: u16) -> Vec<Listener> {
+    Command::new("/usr/sbin/lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpu"])
+        .output()
+        .map(|o| parse_lsof(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+fn parse_job_pid(print: &str) -> Option<i32> {
+    print.lines().find_map(|l| l.trim().strip_prefix("pid = ")?.trim().parse().ok())
+}
+
+/// The PID of our launchd job while it runs.
+fn job_pid() -> Option<i32> {
+    let o = launchctl(&["print", &service()]).ok().filter(|o| o.status.success())?;
+    parse_job_pid(&String::from_utf8_lossy(&o.stdout))
+}
+
+/// The owner token may only go to a listener this user runs, and to our launchd job when that job runs.
+/// Nothing found (nothing listening, or another account's process) is a no.
+pub fn listener_is_ours(found: &[Listener], me: u32, job: Option<i32>) -> bool {
+    !found.is_empty() && found.iter().all(|l| l.uid == me && job.is_none_or(|j| l.pid == j))
+}
+
+/// Checked before anything sends the owner token to `port`. Blocking (runs `lsof` and `launchctl`).
+pub fn token_target_ok(port: u16) -> bool {
+    listener_is_ours(&listeners(port), uid(), job_pid())
+}
+
+/// True when the server on `port` accepts this token (`/api/whoami` → 200). The token is sent only when the
+/// listener passes `token_target_ok`.
+pub fn token_works(port: u16, token: &str) -> bool {
+    token_works_if(port, token, token_target_ok)
+}
+
+fn token_works_if(port: u16, token: &str, owner_ok: impl Fn(u16) -> bool) -> bool {
+    owner_ok(port) && http_get(loopback(port), "/api/whoami", Some(token)).is_some_and(|(code, _)| code == 200)
+}
+
+pub fn healthy(port: u16) -> bool {
+    is_tapedeck_health(port)
+}
+
+/// Poll `/api/health` until it says tapedeck, for at most `secs`. Blocking: run it off the UI thread.
+pub fn wait_healthy(port: u16, secs: u64) -> Result<(), LocalError> {
+    let start = Instant::now();
+    loop {
+        if is_tapedeck_health(port) {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(secs) {
+            return Err(LocalError::NotHealthy);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+pub fn port_state(port: u16) -> PortState {
+    if TcpStream::connect_timeout(&loopback(port), Duration::from_millis(500)).is_ok() {
+        return if is_tapedeck_health(port) { PortState::Tapedeck } else { PortState::Other };
+    }
+    // Nothing on loopback; something could still hold the port on another address.
+    match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+        Ok(_) => PortState::Free,
+        Err(_) => PortState::Other,
+    }
+}
+
+/// Moves the agent, its plist, the runtime and the logs to the Trash. With `delete_data`, also the env file
+/// and the server's data folder. The music folder is never touched.
+pub fn uninstall(p: &Paths, delete_data: bool) -> Result<(), LocalError> {
+    let data = if delete_data { Some(data_to_trash(p, &home())?) } else { None };
+    bootout_and_wait(p)?;
+    to_trash(&p.plist)?;
+    to_trash(&p.support)?;
+    if let Some(logs) = p.log.parent() {
+        to_trash(logs)?;
+    }
+    if let Some(data) = data {
+        to_trash(&p.env)?;
+        to_trash(&data)?;
+    }
+    Ok(())
+}
+
+/// The server's data folder that "Remove Server and My Data" moves to the Trash: `TAPEDECK_DATA` from the env
+/// file, read the way the server reads it (`~` expanded like Python's `expanduser`, a relative path taken from the
+/// agent's working folder). Refused when it is, or holds, the home folder, or when it is, holds or sits inside
+/// the music library.
+fn data_to_trash(p: &Paths, home: &Path) -> Result<PathBuf, LocalError> {
+    let env = fs::read_to_string(&p.env).unwrap_or_default();
+    let from_env = |key| env_value(&env, key).filter(|v| !v.is_empty()).map(|v| p.support.join(expand_user(v, home)));
+    let data = from_env("TAPEDECK_DATA").unwrap_or_else(|| p.data.clone());
+    let library = from_env("TAPEDECK_LIBRARY");
+    let (d, h) = (resolved(&data), resolved(home));
+    let unsafe_dir = within(&h, &d) || library.map(|l| resolved(&l)).is_some_and(|l| within(&l, &d) || within(&d, &l));
+    if unsafe_dir {
+        return Err(LocalError::UnsafeData(data.display().to_string()));
+    }
+    Ok(data)
+}
+
+/// Python's `os.path.expanduser`: `~` and `~/…` use `home`, `~name/…` uses that user's home folder, and a path
+/// whose user does not exist is returned as it is.
+fn expand_user(v: &str, home: &Path) -> PathBuf {
+    let Some(rest) = v.strip_prefix('~') else { return PathBuf::from(v) };
+    let (name, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let base = if name.is_empty() { Some(home.to_path_buf()) } else { user_home(name) };
+    match base {
+        Some(b) => {
+            let joined = format!("{}{tail}", b.to_string_lossy().trim_end_matches('/'));
+            PathBuf::from(if joined.is_empty() { "/" } else { &joined })
+        }
+        None => PathBuf::from(v),
+    }
+}
+
+fn user_home(name: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(name).ok()?;
+    let mut buf = vec![0 as libc::c_char; 4096];
+    // SAFETY: getpwnam_r writes only into `pw` and `buf` (both outlive the call); `out` is null or points at `pw`.
+    unsafe {
+        let mut pw: libc::passwd = std::mem::zeroed();
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        if libc::getpwnam_r(c.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) != 0 || out.is_null() || pw.pw_dir.is_null() {
+            return None;
+        }
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(pw.pw_dir).to_bytes())))
+    }
+}
+
+/// Symlinks resolved when the path exists; otherwise `.` and `..` removed by hand.
+fn resolved(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for c in path.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    })
+}
+
+/// `inner` is `outer` or sits inside it. Compared without case: the Mac's disks usually ignore case.
+fn within(inner: &Path, outer: &Path) -> bool {
+    let lower = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    lower(inner).starts_with(&lower(outer))
+}
+
+/// Can this Mac reach YouTube Music? (TCP to music.youtube.com:443, 3 s.) Blocking.
+pub fn online() -> bool {
+    let Ok(addrs) = ("music.youtube.com", 443).to_socket_addrs() else { return false };
+    addrs.into_iter().any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok())
+}
+
+fn is_private(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+}
+
+/// This Mac's Wi-Fi/Ethernet IPv4 address, read from the interfaces at runtime (private ranges first).
+pub fn lan_ip() -> Option<Ipv4Addr> {
+    let mut found: Vec<(String, Ipv4Addr)> = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `ifap` with a list we walk read-only and free once with freeifaddrs.
+    unsafe {
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return None;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET {
+                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+                let up = ifa.ifa_flags & (libc::IFF_UP as u32) != 0;
+                if up && !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
+                    found.push((name, ip));
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    found.sort_by_key(|(name, ip)| (!name.starts_with("en"), !is_private(*ip), name.clone()));
+    found.first().map(|(_, ip)| *ip)
+}
+
+/// What a phone on the same Wi-Fi opens, e.g. `http://<lan ip>:4540`.
+pub fn lan_address() -> Option<String> {
+    lan_ip().map(|ip| format!("http://{ip}:{PORT}"))
+}
+
+/// Remote mode: the Keychain, as before. Local mode: the owner token from the env file, never copied
+/// into the Keychain; signing out forgets it for this run only. No session is handed out while port 4540 is held
+/// by a process that fails `token_target_ok`; setup then shows the port-busy screen.
+pub struct DesktopStore {
+    inner: Box<dyn SessionStore>,
+    paths: Paths,
+    signed_out: AtomicBool,
+    owner_ok: fn(u16) -> bool,
+}
+
+impl DesktopStore {
+    pub fn new(inner: Box<dyn SessionStore>) -> Self {
+        Self { inner, paths: paths(&home()), signed_out: AtomicBool::new(false), owner_ok: token_target_ok }
+    }
+
+    fn local(&self) -> bool {
+        read_mode(&self.paths) == Some(Mode::Local)
+    }
+}
+
+impl SessionStore for DesktopStore {
+    fn load(&self) -> Option<Session> {
+        if !self.local() {
+            return self.inner.load();
+        }
+        if self.signed_out.load(Ordering::Relaxed) || !(self.owner_ok)(PORT) {
+            return None;
+        }
+        let token = owner_token(&fs::read_to_string(&self.paths.env).ok()?)?;
+        Some(Session { base: LOCAL_BASE.to_owned(), token })
+    }
+    fn save(&self, s: &Session) {
+        if self.local() {
+            self.signed_out.store(false, Ordering::Relaxed);
+        } else {
+            self.inner.save(s);
+        }
+    }
+    fn clear(&self) {
+        if self.local() {
+            self.signed_out.store(true, Ordering::Relaxed);
+        } else {
+            self.inner.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tapedeck-local-test-{}-{name}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A fake home with an env file; returns (home, paths, library).
+    fn data_home(name: &str) -> (PathBuf, Paths, PathBuf) {
+        let home = fs::canonicalize(tmp(name)).unwrap();
+        let p = paths(&home);
+        let library = home.join("Music/Tapedeck");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        fs::write(&p.env, format!("TAPEDECK_LIBRARY={}\n", library.display())).unwrap();
+        (home, p, library)
+    }
+
+    #[test]
+    fn data_to_trash_refuses_home_and_music() {
+        let (home, p, library) = data_home("data-guard");
+        let parent = home.parent().unwrap().to_path_buf();
+        for bad in [
+            "~".to_owned(),
+            "~/".to_owned(),
+            home.display().to_string(),
+            parent.display().to_string(),
+            "/".to_owned(),
+            "~/Music".to_owned(),
+            "~/Music/Tapedeck".to_owned(),
+            library.display().to_string(),
+            "~/Music/Tapedeck/server".to_owned(),
+            format!("{}/../Tapedeck", library.display()),
+            home.display().to_string().to_uppercase(),
+        ] {
+            fs::write(&p.env, format!("TAPEDECK_LIBRARY={}\nTAPEDECK_DATA={bad}\n", library.display())).unwrap();
+            assert!(data_to_trash(&p, &home).is_err(), "TAPEDECK_DATA={bad} was accepted");
+        }
+        // The library written with ~ is expanded too.
+        fs::write(&p.env, "TAPEDECK_LIBRARY=~/Music/Tapedeck\nTAPEDECK_DATA=~/Music/Tapedeck/x\n").unwrap();
+        assert!(data_to_trash(&p, &home).is_err(), "data inside a ~ library was accepted");
+    }
+
+    /// Only the home clause can refuse these: the library is outside home, so no library check matches.
+    #[test]
+    fn data_to_trash_refuses_home_when_library_is_elsewhere() {
+        let (home, p, _) = data_home("data-home-lib-elsewhere");
+        let library = fs::canonicalize(tmp("data-home-lib-elsewhere-music")).unwrap().join("Tapedeck");
+        fs::create_dir_all(&library).unwrap();
+        for bad in ["~".to_owned(), home.display().to_string(), home.parent().unwrap().display().to_string()] {
+            fs::write(&p.env, format!("TAPEDECK_LIBRARY={}\nTAPEDECK_DATA={bad}\n", library.display())).unwrap();
+            assert!(data_to_trash(&p, &home).is_err(), "TAPEDECK_DATA={bad} accepted with the library outside home");
+        }
+    }
+
+    /// Symlinks are resolved before the compare: a link to the home folder is the home folder.
+    #[test]
+    fn data_to_trash_refuses_a_symlink_to_home() {
+        let (home, p, _) = data_home("data-link-home");
+        let links = fs::canonicalize(tmp("data-link-home-links")).unwrap();
+        let library = links.join("Tapedeck");
+        fs::create_dir_all(&library).unwrap();
+        let data = links.join("data-link");
+        if fs::symlink_metadata(&data).is_err() {
+            std::os::unix::fs::symlink(&home, &data).unwrap();
+        }
+        fs::write(&p.env, format!("TAPEDECK_LIBRARY={}\nTAPEDECK_DATA={}\n", library.display(), data.display())).unwrap();
+        assert!(data_to_trash(&p, &home).is_err(), "TAPEDECK_DATA=<symlink to home> was accepted");
+    }
+
+    /// canonicalize fails on a missing path, so only the case-insensitive compare can match these.
+    #[test]
+    fn data_to_trash_refuses_a_missing_case_variant() {
+        let (home, p, library) = data_home("data-case");
+        let upper = |s: &Path| s.display().to_string().to_uppercase();
+        for bad in [format!("{}/NOT-THERE", upper(&library)), format!("{}/NO-SUCH/../..", upper(&home))] {
+            assert!(fs::canonicalize(&bad).is_err(), "{bad} is present on disk");
+            fs::write(&p.env, format!("TAPEDECK_LIBRARY={}\nTAPEDECK_DATA={bad}\n", library.display())).unwrap();
+            assert!(data_to_trash(&p, &home).is_err(), "TAPEDECK_DATA={bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn data_to_trash_expands_tilde_like_python() {
+        let (home, p, library) = data_home("data-ok");
+        assert_eq!(data_to_trash(&p, &home).unwrap(), home.join(".local/share/tapedeck"));
+        for (v, want) in [
+            ("~/td-data", home.join("td-data")),
+            ("~root/td-data", PathBuf::from("/var/root/td-data")),
+            ("~no-such-user-zq/td-data", p.support.join("~no-such-user-zq/td-data")),
+            ("/Volumes/x/td-data", PathBuf::from("/Volumes/x/td-data")),
+        ] {
+            fs::write(&p.env, format!("TAPEDECK_LIBRARY={}\nTAPEDECK_DATA={v}\n", library.display())).unwrap();
+            assert_eq!(data_to_trash(&p, &home).unwrap(), want, "TAPEDECK_DATA={v}");
+        }
+    }
+
+    #[test]
+    fn plist_runs_from_application_support_on_all_interfaces() {
+        let home = Path::new("/Users/jane");
+        let x = agent_plist(&paths(home));
+        assert!(x.contains("<key>Label</key><string>com.tapedeck.app.server</string>"));
+        assert!(x.contains("<key>AssociatedBundleIdentifiers</key><string>com.tapedeck.player</string>"));
+        assert!(x.contains(r#""--host", "0.0.0.0", "--port", "4540""#));
+        assert!(x.contains("<string>/Users/jane/Library/Application Support/Tapedeck/runtime/current/bin/python3</string>"));
+        assert!(x.contains("/Users/jane/Library/Logs/Tapedeck/server.log"));
+        assert!(x.contains("runtime/current/lib/python3.13/site-packages/certifi/cacert.pem"));
+        assert!(x.contains("<key>KeepAlive</key><true/>") && x.contains("<key>RunAtLoad</key><true/>"));
+        for bad in ["/Applications/", "/Volumes/", "AppTranslocation", "127.0.0.1"] {
+            assert!(!x.contains(bad), "plist mentions {bad}");
+        }
+    }
+
+    #[test]
+    fn plist_escapes_home_path() {
+        let home = Path::new("/Users/a&b<c");
+        let x = agent_plist(&paths(home));
+        assert!(x.contains("/Users/a&amp;b&lt;c/Library/Application Support/Tapedeck/runtime/current/bin/python3"));
+        assert!(!x.contains("a&b<c"));
+    }
+
+    #[test]
+    fn merge_env_keeps_existing_lines_byte_for_byte() {
+        let old = "# mine\nTAPEDECK_LIBRARY=/Volumes/music\nTAPEDECK_OWNER_TOKEN=abcdefghijklmnopqrstuvwx\nexport X='y'";
+        assert_eq!(merge_env(Some(old), Path::new("/Users/jane/Music/Tapedeck")), old);
+        let tokens = "TAPEDECK_OWNER_TOKEN=abcdefghijklmnopqrstuvwx\nTAPEDECK_AGENT_TOKEN=zyxwvutsrqponmlkjihgfedc";
+        let merged = merge_env(Some(tokens), Path::new("/Users/jane/Music/Tapedeck"));
+        assert!(merged.starts_with(&format!("{tokens}\n")));
+        assert!(merged.ends_with("\nTAPEDECK_LIBRARY=/Users/jane/Music/Tapedeck\n"));
+    }
+
+    #[test]
+    fn merge_env_adds_library_when_missing() {
+        assert_eq!(merge_env(None, Path::new("/Users/Jane Doe/Music/Tapedeck")), "TAPEDECK_LIBRARY=/Users/Jane Doe/Music/Tapedeck\n");
+        assert_eq!(
+            merge_env(Some("# TAPEDECK_LIBRARY=/old\nTAPEDECK_LIBRARY=\n"), Path::new("/m")),
+            "# TAPEDECK_LIBRARY=/old\nTAPEDECK_LIBRARY=\nTAPEDECK_LIBRARY=/m\n"
+        );
+        assert_eq!(library_of(&merge_env(None, Path::new("/m/T"))), Some(PathBuf::from("/m/T")));
+    }
+
+    #[test]
+    fn runtime_update_follows_the_build() {
+        let a = r#"{"version":"0.1.0","build":"20261203","arch":"arm64","python":"3.13.18","yt_dlp":"2026.10.26"}"#;
+        let b = r#"{"version":"0.1.0","build":"20261204","arch":"arm64","python":"3.13.18","yt_dlp":"2026.10.26"}"#;
+        assert!(needs_runtime_update(b, Some(a)));
+        assert!(!needs_runtime_update(a, Some(a)));
+        assert!(needs_runtime_update(a, None));
+        assert!(needs_runtime_update(a, Some("not json")));
+    }
+
+    #[test]
+    fn runtime_update_follows_the_architecture() {
+        let arm = r#"{"version":"0.1.0","build":"u1","arch":"arm64","python":"3.13.18","yt_dlp":"2026.11.23"}"#;
+        let x86 = r#"{"version":"0.1.0","build":"u1","arch":"x86_64","python":"3.13.18","yt_dlp":"2026.11.23"}"#;
+        let no_arch = r#"{"version":"0.1.0","build":"u1","python":"3.13.18","yt_dlp":"2026.11.23"}"#;
+        assert!(needs_runtime_update(arm, Some(x86)), "an Intel runtime moved to Apple silicon is unpacked again");
+        assert!(needs_runtime_update(x86, Some(arm)));
+        assert!(needs_runtime_update(arm, Some(no_arch)), "a runtime from before the universal DMG names no arch");
+        assert!(!needs_runtime_update(x86, Some(x86)));
+        assert_ne!(runtime_stamp(arm), runtime_stamp(x86));
+        assert_eq!(runtime_stamp(x86).as_deref(), Some("u1-x86_64"));
+    }
+
+    #[test]
+    fn intel_note_follows_the_installed_runtime() {
+        let arm = r#"{"version":"0.1.0","build":"u1","arch":"arm64"}"#;
+        let x86 = r#"{"version":"0.1.0","build":"u1","arch":"x86_64"}"#;
+        assert_eq!(intel_note(Some(x86), "x86_64"), Some(INTEL_NOTE));
+        assert_eq!(intel_note(Some(x86), "aarch64"), Some(INTEL_NOTE), "the installed x86_64 runtime decides, not only the CPU");
+        assert_eq!(intel_note(None, "x86_64"), Some(INTEL_NOTE), "before the first unpack the CPU decides");
+        assert_eq!(intel_note(Some(arm), "x86_64"), Some(INTEL_NOTE));
+        assert_eq!(intel_note(Some(arm), "aarch64"), None);
+        assert_eq!(intel_note(None, "aarch64"), None);
+        assert!(INTEL_NOTE.contains("48.0.1") && INTEL_NOTE.contains("known security advisories"));
+    }
+
+    #[test]
+    fn runtime_archive_follows_the_cpu() {
+        let r = Path::new("/Applications/Tapedeck.app/Contents/Resources");
+        assert_eq!(runtime_files(r, "aarch64"), Some((r.join("runtime-arm64.tar.xz"), r.join("runtime-arm64.json"))));
+        assert_eq!(runtime_files(r, "x86_64"), Some((r.join("runtime-x86_64.tar.xz"), r.join("runtime-x86_64.json"))));
+        assert_eq!(runtime_files(r, "powerpc"), None);
+    }
+
+    #[test]
+    fn owner_token_ignores_comments() {
+        let env = "# TAPEDECK_OWNER_TOKEN=commented\nTAPEDECK_AGENT_TOKEN=agent-token-123456\nTAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\n";
+        assert_eq!(owner_token(env).as_deref(), Some("owner-token-abcdefgh"));
+        assert_eq!(owner_token("# TAPEDECK_OWNER_TOKEN=x\n"), None);
+        assert_eq!(owner_token("TAPEDECK_OWNER_TOKEN='quoted-owner-token'\n").as_deref(), Some("quoted-owner-token"));
+    }
+
+    /// A JSON endpoint on a free loopback port. It hands every request it reads to the test.
+    fn serve(body: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(4) {
+                let Ok(mut s) = s else { continue };
+                // Read the whole request first: closing with unread bytes resets the connection.
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
+                let _ = write!(
+                    s,
+                    "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (port, rx)
+    }
+
+    fn serve_once(body: &'static str) -> u16 {
+        serve(body).0
+    }
+
+    #[test]
+    fn port_state_tells_tapedeck_from_other() {
+        let td = serve_once(r#"{"ok":true,"name":"tapedeck","version":"0.1.0"}"#);
+        assert_eq!(port_state(td), PortState::Tapedeck);
+        let other = serve_once(r#"{"ok":true,"name":"something-else"}"#);
+        assert_eq!(port_state(other), PortState::Other);
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        assert_eq!(port_state(free), PortState::Free);
+    }
+
+    #[test]
+    fn mode_round_trips() {
+        let p = paths(&tmp("mode"));
+        assert_eq!(read_mode(&p), None);
+        write_mode(&p, Mode::Remote).unwrap();
+        assert_eq!(fs::read_to_string(p.support.join("mode.json")).unwrap(), "{\"mode\":\"remote\"}\n");
+        assert_eq!(read_mode(&p), Some(Mode::Remote));
+        write_mode(&p, Mode::Local).unwrap();
+        assert_eq!(read_mode(&p), Some(Mode::Local));
+    }
+
+    #[test]
+    fn write_env_is_private_and_keeps_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = paths(&tmp("env"));
+        fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\n").unwrap();
+        write_env(&p, Path::new("/Users/x/Music/Tapedeck")).unwrap();
+        let text = fs::read_to_string(&p.env).unwrap();
+        assert_eq!(text, "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\nTAPEDECK_LIBRARY=/Users/x/Music/Tapedeck\n");
+        assert_eq!(fs::metadata(&p.env).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn current_link_swaps() {
+        let p = paths(&tmp("link"));
+        fs::create_dir_all(runtime_root(&p).join("b1")).unwrap();
+        fs::create_dir_all(runtime_root(&p).join("b2")).unwrap();
+        point_current(&p, "b1").unwrap();
+        assert_eq!(current_build(&p).as_deref(), Some("b1"));
+        point_current(&p, "b2").unwrap();
+        assert_eq!(current_build(&p).as_deref(), Some("b2"));
+    }
+
+    #[test]
+    fn quarantine_is_stripped_from_the_whole_tree() {
+        let d = tmp("xattr");
+        fs::create_dir_all(d.join("bin")).unwrap();
+        fs::write(d.join("bin/f"), "x").unwrap();
+        for p in [d.clone(), d.join("bin"), d.join("bin/f")] {
+            let st = Command::new("/usr/bin/xattr").args(["-w", "com.apple.quarantine", "0083;0;Safari;"]).arg(&p).status();
+            assert!(st.unwrap().success());
+        }
+        assert!(quarantined_anywhere(&d));
+        strip_quarantine(&d);
+        assert!(!quarantined_anywhere(&d));
+    }
+
+    #[test]
+    fn desktop_store_local_mode_uses_env_token() {
+        // DesktopStore reads HOME; build one by hand on a temp home instead.
+        struct Never;
+        impl SessionStore for Never {
+            fn load(&self) -> Option<Session> {
+                Some(Session { base: "http://remote".into(), token: "kc".into() })
+            }
+            fn save(&self, _: &Session) {}
+            fn clear(&self) {}
+        }
+        let p = paths(&tmp("store"));
+        let s =
+            DesktopStore { inner: Box::new(Never), paths: p.clone(), signed_out: AtomicBool::new(false), owner_ok: |_| true };
+        assert_eq!(s.load().map(|x| x.token).as_deref(), Some("kc"));
+        write_mode(&p, Mode::Local).unwrap();
+        fs::create_dir_all(p.env.parent().unwrap()).unwrap();
+        fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\n").unwrap();
+        let got = s.load().unwrap();
+        assert_eq!((got.base.as_str(), got.token.as_str()), (LOCAL_BASE, "owner-token-abcdefgh"));
+        s.clear();
+        assert_eq!(s.load(), None);
+        // Port 4540 held by another account: no session, so the player never sends the token there.
+        let squatted =
+            DesktopStore { inner: Box::new(Never), paths: p.clone(), signed_out: AtomicBool::new(false), owner_ok: |_| false };
+        assert_eq!(squatted.load(), None);
+    }
+
+    #[test]
+    fn listener_must_be_this_user_and_our_job() {
+        let me = 501;
+        assert!(listener_is_ours(&[Listener { pid: 40, uid: me }], me, None));
+        assert!(listener_is_ours(&[Listener { pid: 40, uid: me }], me, Some(40)));
+        assert!(!listener_is_ours(&[Listener { pid: 40, uid: 502 }], me, None));
+        assert!(!listener_is_ours(&[Listener { pid: 40, uid: me }, Listener { pid: 41, uid: 0 }], me, None));
+        assert!(!listener_is_ours(&[Listener { pid: 40, uid: me }], me, Some(39)));
+        assert!(!listener_is_ours(&[], me, None));
+    }
+
+    #[test]
+    fn lsof_and_launchctl_output_parse() {
+        let out = "p575\nu501\nf15\nf16\np579\nu0\nf12\n";
+        assert_eq!(parse_lsof(out), vec![Listener { pid: 575, uid: 501 }, Listener { pid: 579, uid: 0 }]);
+        assert_eq!(parse_lsof(""), vec![]);
+        let print = "gui/501/com.tapedeck.app.server = {\n\tactive count = 1\n\tstate = running\n\tpid = 851\n}\n";
+        assert_eq!(parse_job_pid(print), Some(851));
+        assert_eq!(parse_job_pid("gui/501/x = {\n\tstate = not running\n}\n"), None);
+    }
+
+    #[test]
+    fn token_is_not_sent_to_another_users_listener() {
+        let me = 501;
+        let (port, seen) = serve("{}");
+        let other_user = |_: u16| listener_is_ours(&[Listener { pid: 77, uid: me + 1 }], me, None);
+        assert!(!token_works_if(port, "owner-token-secret", other_user));
+        assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "a request reached the other user's listener");
+        let same_user = |_: u16| listener_is_ours(&[Listener { pid: 77, uid: me }], me, None);
+        assert!(token_works_if(port, "owner-token-secret", same_user));
+        assert!(seen.recv_timeout(Duration::from_secs(2)).unwrap().contains("Authorization: Bearer owner-token-secret"));
+    }
+
+    #[test]
+    fn lan_ip_is_not_loopback() {
+        if let Some(ip) = lan_ip() {
+            assert!(!ip.is_loopback() && !ip.is_unspecified());
+        }
+    }
+}

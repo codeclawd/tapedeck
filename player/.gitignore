@@ -1,0 +1,5 @@
+.cargo/
+# Design work holds album art and the owner's listening data: keep it local.
+design/
+# Cargo build output when CARGO_TARGET_DIR is not set (1.6 GB+).
+target/

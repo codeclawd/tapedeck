@@ -1,0 +1,12 @@
+[package]
+name = "tapedeck-spike"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+iced = { version = "0.14", features = ["advanced"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+window-vibrancy = "0.6"

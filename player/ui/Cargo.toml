@@ -1,0 +1,16 @@
+[package]
+name = "tapedeck-ui"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+tapedeck-core = { path = "../core" }
+iced = { version = "0.14", features = ["advanced", "image", "tokio"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+lru = "0.12"
+
+# The local time zone offset for History and Activity dates (`localtime_r`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

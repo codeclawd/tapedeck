@@ -1,0 +1,3385 @@
+//! App state, messages and update logic. Views live in `view/`; nothing here
+//! depends on how a screen looks beyond the fixed row heights lists scroll by.
+
+use crate::covers::{self, Covers, Key, PX_LARGE, PX_SHELF, PX_SMALL, PX_TINT};
+use crate::palette::{self, Action, Filter, PItem, YtLink};
+use crate::theme::{self as th, motion};
+use iced::keyboard::{self, Key as K, Modifiers, key::Named};
+use iced::widget::{Id, operation, scrollable};
+use iced::{Color, Event, Point, Size, Subscription, Task, window};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use tapedeck_core::queue::Effect;
+use tapedeck_core::{
+    Album, Artist, AudioBackend, Client, DownloadItem, Feed, Health, HistoryEntry, Job, Kind, Lyrics, Permission,
+    Permissions, Playlist, PrivateRule, Queue, SearchAll, SpotifyImport, Status, Track, WhoAmI, YoutubeReach,
+};
+
+/// Server address + token, kept by the platform (Keychain on desktop, localStorage on web).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub base: String,
+    pub token: String,
+}
+
+pub trait SessionStore {
+    fn load(&self) -> Option<Session>;
+    fn save(&self, s: &Session);
+    fn clear(&self);
+    /// The volume (0..1) the user last set; `None` the first time.
+    fn volume(&self) -> Option<f32> {
+        None
+    }
+    fn save_volume(&self, _: f32) {}
+}
+
+/// The login form checks the address this long after typing stops.
+const HEALTH_AFTER: Duration = Duration::from_millis(600);
+
+/// First-run volume: half, never full blast.
+const DEFAULT_VOLUME: f32 = 0.5;
+/// A volume change is saved once it has settled this long (a drag writes once).
+const VOLUME_SAVE_AFTER: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Route {
+    Login,
+    Discover,
+    Search,
+    Album(String),
+    Artist(String),
+    Playlist(String),
+    Library,
+    Likes,
+    History,
+    Activity,
+    Privacy,
+    System,
+    Queue,
+    NowPlaying,
+}
+
+#[derive(Debug, Clone)]
+pub enum Load<T> {
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Load<T> {
+    pub fn ready(&self) -> Option<&T> {
+        match self {
+            Load::Ready(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// What the pointer is over, for rows that show actions on hover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hover {
+    Quick(usize),
+    Column(usize),
+    Queue(usize),
+    Row(usize),
+}
+
+/// A floating menu: a list row's "more" menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    Row(usize),
+    /// A Quick picks row's "more" sheet on the narrow layout: shelf, item.
+    Shelf(usize, usize),
+}
+
+/// What a row menu can do with its song.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAct {
+    PlayNext,
+    AddToQueue,
+    Radio,
+    GoAlbum,
+    GoArtist,
+    Hide,
+    /// Undo the download job that wrote this library song (owner only).
+    Undo(i64),
+}
+
+/// One line of the History list: a day label, or entry `.0` of the loaded history.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HRow {
+    Day(String),
+    Entry(usize),
+}
+
+/// Full-screen player's right side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NpTab {
+    #[default]
+    Lyrics,
+    UpNext,
+}
+
+/// A Queue row being dragged: where it came from, where the pointer grabbed it,
+/// and the pointer's y in list coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drag {
+    pub from: usize,
+    pub grab: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    // Session
+    LoginField(LoginField, String),
+    LoginSubmit,
+    LoginDone(Result<Session, String>),
+    /// Check the typed address if no newer keystroke came (`.0` is the check's number).
+    CheckHealth(u64),
+    /// `GET /api/health` on the typed address answered.
+    LoginHealth(u64, Result<Health, String>),
+    SignOut,
+    /// Open or close the account menu (top-bar button).
+    AccountMenu(bool),
+    WhoAmILoaded(Result<WhoAmI, String>),
+    // Navigation and data
+    Go(Route),
+    Back,
+    Forward,
+    FeedLoaded(Result<Feed, String>),
+    RefreshFeed,
+    SearchInput(String),
+    SearchDone(u64, Result<SearchAll, String>),
+    AlbumLoaded(Result<Album, String>),
+    ArtistLoaded(Result<Artist, String>),
+    PlaylistLoaded(Result<Playlist, String>),
+    LibraryLoaded(Result<Vec<Track>, String>),
+    LikesLoaded(Result<Vec<Track>, String>),
+    LyricsLoaded(String, Result<Option<Lyrics>, String>),
+    CoverLoaded(Key, Result<iced::widget::image::Handle, String>),
+    TintLoaded(String, Result<Option<(Color, Color)>, String>),
+    // Playback
+    PlayList(Vec<Track>, usize),
+    /// Put these songs right after the playing one, in this order (album / playlist "Play next").
+    PlayNextAll(Vec<Track>),
+    /// Play row `.0` of the list screen and queue the rest of it.
+    PlayRow(usize),
+    /// Play item `.1` of feed shelf `.0` and queue the rest of the shelf.
+    PlayShelf(usize, usize),
+    Enqueue(Track, bool),
+    QueueJump(usize),
+    QueueMove(usize, usize),
+    QueueRemove(usize),
+    QueueClear,
+    Autoplay(bool),
+    Next,
+    Prev,
+    TogglePlay,
+    Seek(f64),
+    /// The seek rail moved: show this position until it is let go.
+    SeekDrag(f64),
+    /// The seek rail was let go: seek to where it was dragged.
+    SeekRelease,
+    Volume(f32),
+    /// Save the volume if no change came after change number `.0`.
+    SaveVolume(u64),
+    ToggleMute,
+    Like(Track),
+    Download(DownloadItem, String),
+    /// Download several items as one job ("Download all" on Likes).
+    DownloadMany(Vec<DownloadItem>, String),
+    Downloaded(Result<tapedeck_core::Job, String>),
+    Radio(String),
+    RadioLoaded(Result<Vec<Track>, String>),
+    Hide(Track),
+    AutoplayLoaded(u64, Result<Vec<Track>, String>),
+    Tick(Instant),
+    Frame(Instant),
+    // Chrome
+    Resized(Size),
+    ToggleColumn,
+    Hover(Hover),
+    Unhover(Hover),
+    DiscoverScrolled(scrollable::Viewport),
+    ListScrolled(scrollable::Viewport),
+    ShelfPage(usize, i32),
+    Focus(Option<(usize, usize)>),
+    NowPlayingTab(NpTab),
+    QueueFocus(Option<usize>),
+    DragStart(usize, f32),
+    DragMove(Point),
+    /// Move the dragged row by this many px (keyboard-free staging in the dev harness).
+    DragBy(f32),
+    DragEnd,
+    // Command pane
+    CommandPalette(bool),
+    PaletteFilter(Filter),
+    PaletteSelect(usize),
+    PaletteAction(usize),
+    PaletteRun,
+    PastePrompt,
+    Pasted(Option<String>),
+    SpotifyLoaded(String, Result<SpotifyImport, String>),
+    /// The song behind a pasted YouTube Music link.
+    LinkTrack(Result<Track, String>),
+    Key(keyboard::Event, bool),
+    ToastExpired(u64),
+    /// The × on an error toast.
+    ToastClose,
+    /// Load the playing song again after its audio failed.
+    RetryPlay,
+    // Offline
+    /// Once a second while the server is unreachable: run the health check when it is due.
+    OfflineTick(Instant),
+    /// "Retry now" on the offline banner.
+    RetryNow,
+    HealthChecked(Result<Health, String>),
+    // List pages
+    OpenMenu(Option<Menu>),
+    RowAction(usize, RowAct),
+    /// A row menu action on item `.1` of feed shelf `.0` (narrow Quick picks).
+    ShelfAction(usize, usize, RowAct),
+    /// Page a named strip of cards (Search and Artist shelves) by one page.
+    StripPage(&'static str, i32),
+    UndoJob(i64),
+    Undone(Result<u64, String>),
+    /// The Library filter field changed.
+    LibraryFilter(String),
+    // History
+    HistoryLoaded(Result<Vec<HistoryEntry>, String>),
+    /// Play history entry `.0`.
+    PlayHistory(usize),
+    /// Remove one history entry (`DELETE /api/history/{id}`).
+    HistoryRemove(i64),
+    /// "Clear history": the first press asks, the second clears.
+    HistoryClear,
+    HistoryChanged(Result<(), String>),
+    // Activity
+    JobsLoaded(Result<Vec<Job>, String>),
+    /// Reload the jobs (every 2 s while one is queued or running).
+    JobsPoll(Instant),
+    // Privacy
+    PermissionsLoaded(Result<Permissions, String>),
+    RulesLoaded(Result<Vec<PrivateRule>, String>),
+    /// Turn one agent permission on or off (`PUT /api/permissions` with that key only).
+    SetPermission(Permission, bool),
+    /// Which jobs an agent may undo: "off", "own" or "all".
+    SetUndo(&'static str),
+    PermissionsSaved(Result<Permissions, String>),
+    RemoveRule(i64),
+    RuleRemoved(Result<(), String>),
+    /// A hide-from-agents rule was added: reload the rules if Privacy shows them.
+    RulesReload,
+    // System
+    StatusLoaded(Result<Status, String>),
+    /// "Check now": ask the server to try YouTube's audio again (`POST /api/check-stream`).
+    CheckStream,
+    StreamChecked(Result<YoutubeReach, String>),
+    /// Drop Likes rows whose fade-out has finished.
+    LikesPrune,
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum LoginField {
+    Base,
+    Username,
+    Password,
+}
+
+/// Window tint: the stops shown now cross-fade from `from` to `to`.
+pub(crate) struct Tint {
+    pub from: (Color, Color),
+    pub to: (Color, Color),
+    pub start: Instant,
+    /// Cover the tint belongs to, so late answers for an old track are dropped.
+    pub cover: Option<String>,
+}
+
+impl Tint {
+    pub fn now(&self, now: Instant) -> (Color, Color) {
+        let e = motion::out(motion::progress(self.start, now, motion::TINT));
+        (th::mix(self.from.0, self.to.0, e), th::mix(self.from.1, self.to.1, e))
+    }
+}
+
+/// The server stopped answering: when the next `/api/health` check runs, and whether one runs now.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Offline {
+    pub next: Instant,
+    pub checking: bool,
+}
+
+/// What a failed song's row and toast say, from the audio error.
+pub(crate) fn play_error(e: &str) -> &'static str {
+    if e.contains("502") || e.contains("403") || e.contains("refused") {
+        "YouTube refused the audio for this song"
+    } else {
+        "This song could not be loaded"
+    }
+}
+
+/// Messages that need the server: ignored while it is unreachable (the banner says so).
+fn needs_server(m: &Message) -> bool {
+    matches!(
+        m,
+        Message::PlayList(..)
+            | Message::PlayNextAll(_)
+            | Message::PlayRow(_)
+            | Message::PlayShelf(..)
+            | Message::PlayHistory(_)
+            | Message::Download(..)
+            | Message::DownloadMany(..)
+            | Message::Radio(_)
+            | Message::SearchInput(_)
+    )
+}
+
+/// The command pane's own state.
+pub(crate) struct Palette {
+    pub open: bool,
+    pub opened: Instant,
+    pub closed: Option<Instant>,
+    pub filter: Filter,
+    pub sel: usize,
+    pub in_actions: bool,
+    pub act: usize,
+    /// A pasted Spotify link and its preview.
+    pub spotify: Option<(String, Load<SpotifyImport>)>,
+    /// A YouTube Music link or id in the field.
+    pub link: Option<YtLink>,
+}
+
+/// See [`App::pane_perf`].
+pub(crate) struct PanePerf {
+    pub start: Instant,
+    pub view: std::cell::Cell<Option<Instant>>,
+    pub frame: Option<Instant>,
+}
+
+/// Scroll benchmark (dev harness): frame times while Discover auto-scrolls.
+pub struct Bench {
+    pub start: Option<Instant>,
+    pub frames: Vec<Instant>,
+    pub secs: f32,
+    pub px_per_s: f32,
+    pub done: bool,
+}
+
+pub struct App {
+    pub(crate) client: Client,
+    store: Box<dyn SessionStore>,
+    pub(crate) audio: Box<dyn AudioBackend>,
+    pub(crate) queue: Queue,
+    pub(crate) route: Route,
+    history: Vec<Route>,
+    forward: Vec<Route>,
+    pub(crate) login: (String, String, String, Option<String>),
+    /// Is there a tapedeck server at the typed address, and which check is the latest.
+    pub(crate) login_health: Load<Health>,
+    health_seq: u64,
+    pub(crate) feed: Load<Feed>,
+    /// Top y of each Discover shelf in the scrolled list, and the list's total height.
+    pub(crate) shelf_y: (Vec<f32>, f32),
+    pub(crate) shelf_page: HashMap<usize, usize>,
+    /// Widths of the three Quick picks columns (0 until the feed is laid out).
+    pub(crate) quick_cols: [f32; 3],
+    pub(crate) focus: Option<(usize, usize)>,
+    pub(crate) discover_view: (f32, f32),
+    pub(crate) list_view: (f32, f32),
+    pub(crate) search_q: String,
+    pub(crate) search: Load<SearchAll>,
+    search_seq: u64,
+    pub(crate) album: Load<Album>,
+    pub(crate) artist: Load<Artist>,
+    pub(crate) playlist: Load<Playlist>,
+    pub(crate) library: Load<Vec<Track>>,
+    /// Library filter (⌘F): title, artist or album contains it; and the rows it leaves.
+    pub(crate) library_filter: String,
+    pub(crate) library_shown: Vec<Track>,
+    pub(crate) likes: Load<Vec<Track>>,
+    /// Likes rows fading out after an unlike (video id → when it started).
+    pub(crate) unliked: HashMap<String, Instant>,
+    /// History (owner only), its lines with day labels, the focused entry and the clear confirm.
+    pub(crate) history_list: Load<Vec<HistoryEntry>>,
+    pub(crate) history_rows: Vec<HRow>,
+    pub(crate) history_focus: Option<usize>,
+    pub(crate) history_confirm: bool,
+    /// Download jobs (`/api/jobs`): the Activity page and the nav badge.
+    pub(crate) jobs: Load<Vec<Job>>,
+    /// Privacy: agent permissions and hide-from-agents rules (owner only).
+    pub(crate) permissions: Load<Permissions>,
+    pub(crate) rules: Load<Vec<PrivateRule>>,
+    /// Server status (`/api/status`): System, and the YouTube banner on Discover.
+    pub(crate) status: Load<Status>,
+    /// "Check now" is waiting for the server.
+    pub(crate) checking: bool,
+    pub(crate) lyrics: Option<(String, Load<Option<Lyrics>>)>,
+    pub(crate) lyric_line: (Option<usize>, Instant),
+    pub(crate) covers: Covers,
+    pub(crate) tint: Tint,
+    pub(crate) palette: Palette,
+    pub(crate) toast: Option<(u64, String, Instant)>,
+    toast_seq: u64,
+    /// An error toast's Retry (it also gets a close button and stays 6 s).
+    pub(crate) toast_retry: Option<Message>,
+    /// Set while the server does not answer (offline banner, play / search / downloads off).
+    pub(crate) offline: Option<Offline>,
+    /// The account menu, open while `Some`: who is signed in.
+    pub(crate) account: Option<Load<WhoAmI>>,
+    /// Signed-in account and scope (`/api/whoami`), loaded once after sign-in.
+    pub(crate) whoami: Option<WhoAmI>,
+    /// Open row menu.
+    pub(crate) menu: Option<Menu>,
+    /// Where the playing list came from ("Late night", "Library"), for the narrow player's header.
+    pub(crate) playing_from: Option<String>,
+    /// Songs that failed to play (video id → what went wrong), shown on their rows.
+    pub(crate) row_errors: HashMap<String, String>,
+    /// First card shown in each named strip (Search and Artist shelves).
+    pub(crate) strip_page: HashMap<&'static str, usize>,
+    /// When the app started (skeleton pulse phase).
+    pub(crate) started: Instant,
+    pub(crate) position: f64,
+    /// Where the seek rail is held while dragging; the audio seeks there on release.
+    seek_drag: Option<f64>,
+    pub(crate) volume: f32,
+    volume_seq: u64,
+    muted_from: Option<f32>,
+    reported_playing: bool,
+    pub(crate) window: Size,
+    pub(crate) column_hidden: bool,
+    pub(crate) hover: Option<Hover>,
+    pub(crate) np_tab: NpTab,
+    pub(crate) queue_focus: Option<usize>,
+    pub(crate) drag: Option<Drag>,
+    /// Like state changed in this session (video id → liked), over what the server sent.
+    pub(crate) liked: HashMap<String, bool>,
+    pub(crate) track_start: Instant,
+    pub(crate) now: Instant,
+    mods: Modifiers,
+    /// Dev timing of the pane's first open (with `perf`): ⌘K, the first view that holds the
+    /// pane, and the first frame event. The second frame event only comes after the first
+    /// pane frame was presented, so it closes the measurement.
+    pub(crate) pane_perf: Option<PanePerf>,
+    /// Dev only: auto-scroll Discover and print frame times.
+    pub bench: Option<Bench>,
+    /// Dev only: print the time from ⌘K to the pane's first frame.
+    pub perf: bool,
+}
+
+/// What a background task failed with, as one line for the UI.
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+pub(crate) fn discover_id() -> Id {
+    Id::new("discover")
+}
+pub(crate) fn list_id() -> Id {
+    Id::new("list")
+}
+pub(crate) fn palette_input_id() -> Id {
+    Id::new("palette-input")
+}
+pub(crate) fn library_filter_id() -> Id {
+    Id::new("library-filter")
+}
+
+/// Library rows whose title, artists or album contain `q` (any case); all rows for an empty `q`.
+pub(crate) fn filter_rows(rows: &[Track], q: &str) -> Vec<Track> {
+    let q = q.trim().to_lowercase();
+    if q.is_empty() {
+        return rows.to_vec();
+    }
+    rows.iter()
+        .filter(|t| {
+            t.title.to_lowercase().contains(&q)
+                || t.artist_line().to_lowercase().contains(&q)
+                || t.album.as_deref().is_some_and(|a| a.to_lowercase().contains(&q))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Quick-pick shelves draw as three columns of rows instead of covers.
+pub(crate) fn is_rows_shelf(id: &str) -> bool {
+    id == "genius-mix"
+}
+/// Songs a rows shelf shows (3 columns x 3 rows).
+pub(crate) const QUICK_PICKS: usize = 9;
+
+impl App {
+    pub fn new(default_base: &str, store: Box<dyn SessionStore>, audio: Box<dyn AudioBackend>) -> (Self, Task<Message>) {
+        let session = store.load();
+        let base = session.as_ref().map(|s| s.base.clone()).unwrap_or_else(|| default_base.to_owned());
+        let client = Client::new(&base, session.as_ref().map(|s| s.token.clone()))
+            .or_else(|_| Client::new(default_base, None))
+            .expect("default server address is valid");
+        let signed_in = session.is_some();
+        let volume = store.volume().filter(|v| v.is_finite()).map_or(DEFAULT_VOLUME, |v| v.clamp(0.0, 1.0));
+        let mut audio = audio;
+        audio.set_volume(volume);
+        let now = Instant::now();
+        let fallback = (th::FALLBACK_A, th::FALLBACK_B);
+        let mut app = Self {
+            client,
+            store,
+            audio,
+            queue: Queue::default(),
+            route: if signed_in { Route::Discover } else { Route::Login },
+            history: Vec::new(),
+            forward: Vec::new(),
+            login: (base, String::new(), String::new(), None),
+            login_health: Load::Idle,
+            health_seq: 0,
+            feed: Load::Idle,
+            shelf_y: (Vec::new(), 0.0),
+            shelf_page: HashMap::new(),
+            quick_cols: [0.0; 3],
+            focus: None,
+            discover_view: (0.0, 900.0),
+            list_view: (0.0, 900.0),
+            search_q: String::new(),
+            search: Load::Idle,
+            search_seq: 0,
+            album: Load::Idle,
+            artist: Load::Idle,
+            playlist: Load::Idle,
+            library: Load::Idle,
+            library_filter: String::new(),
+            library_shown: Vec::new(),
+            likes: Load::Idle,
+            unliked: HashMap::new(),
+            history_list: Load::Idle,
+            history_rows: Vec::new(),
+            history_focus: None,
+            history_confirm: false,
+            jobs: Load::Idle,
+            permissions: Load::Idle,
+            rules: Load::Idle,
+            status: Load::Idle,
+            checking: false,
+            lyrics: None,
+            lyric_line: (None, now),
+            covers: Covers::default(),
+            tint: Tint { from: fallback, to: fallback, start: now, cover: None },
+            palette: Palette {
+                open: false,
+                opened: now,
+                closed: None,
+                filter: Filter::All,
+                sel: 0,
+                in_actions: false,
+                act: 0,
+                spotify: None,
+                link: None,
+            },
+            account: None,
+            whoami: None,
+            menu: None,
+            playing_from: None,
+            row_errors: HashMap::new(),
+            strip_page: HashMap::new(),
+            started: now,
+            toast: None,
+            toast_seq: 0,
+            toast_retry: None,
+            offline: None,
+            position: 0.0,
+            seek_drag: None,
+            volume,
+            volume_seq: 0,
+            muted_from: None,
+            reported_playing: false,
+            window: Size::new(1440.0, 900.0),
+            column_hidden: false,
+            hover: None,
+            np_tab: NpTab::Lyrics,
+            queue_focus: None,
+            drag: None,
+            liked: HashMap::new(),
+            track_start: now,
+            now,
+            mods: Modifiers::default(),
+            pane_perf: None,
+            bench: None,
+            perf: false,
+        };
+        let task = if signed_in {
+            Task::batch([app.load_feed(false), app.load_whoami(), app.load_jobs(), app.load_status()])
+        } else {
+            // First run: say at once whether the default address answers.
+            app.update(Message::CheckHealth(0))
+        };
+        (app, task)
+    }
+
+    fn load_status(&self) -> Task<Message> {
+        let c = self.client.clone();
+        Task::perform(async move { c.status().await.map_err(err) }, Message::StatusLoaded)
+    }
+
+    /// The server can't reach YouTube's audio: `Some(detail)` (Discover shows a banner).
+    pub(crate) fn youtube_blocked(&self) -> Option<String> {
+        let y = self.status.ready()?.youtube.as_ref()?;
+        (y.youtube == Some(false)).then(|| y.detail.clone().unwrap_or_default())
+    }
+
+    fn load_jobs(&self) -> Task<Message> {
+        let c = self.client.clone();
+        Task::perform(async move { c.jobs(th::JOBS_LIMIT).await.map_err(err) }, Message::JobsLoaded)
+    }
+
+    /// Jobs still queued or running (the Activity badge).
+    pub(crate) fn busy_jobs(&self) -> usize {
+        self.jobs.ready().map_or(0, |j| j.iter().filter(|j| matches!(j.status.as_str(), "queued" | "running")).count())
+    }
+
+    fn load_whoami(&self) -> Task<Message> {
+        let c = self.client.clone();
+        Task::perform(async move { c.whoami().await.map_err(err) }, Message::WhoAmILoaded)
+    }
+
+    /// Owner scope: hide-from-agents, privacy changes, history and undo are offered.
+    pub(crate) fn is_owner(&self) -> bool {
+        self.whoami.as_ref().is_some_and(|w| w.scope == "owner")
+    }
+
+    pub(crate) fn nav_depth(&self) -> (usize, usize) {
+        (self.history.len(), self.forward.len())
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn current_index(&self) -> Option<usize> {
+        self.queue.current_index()
+    }
+
+    pub fn position(&self) -> f64 {
+        self.position
+    }
+
+    /// The position the seek rail and time show: where it is dragged, else where audio is.
+    pub(crate) fn shown_position(&self) -> f64 {
+        self.seek_drag.unwrap_or(self.position)
+    }
+
+    pub fn feed(&self) -> Option<&Feed> {
+        self.feed.ready()
+    }
+
+    /// The 390 layout (a phone browser): header, pill row, page and a small capsule.
+    pub(crate) fn narrow(&self) -> bool {
+        self.window.width < th::NARROW_BELOW
+    }
+
+    /// The Now Playing column shows at 1100 px and up unless the user hid it (⌘\).
+    pub(crate) fn column_shown(&self) -> bool {
+        !self.column_hidden && self.window.width >= th::COLLAPSE_BELOW
+    }
+
+    pub(crate) fn is_liked(&self, t: &Track) -> bool {
+        t.video_id.as_ref().and_then(|v| self.liked.get(v).copied()).unwrap_or(t.liked)
+    }
+
+    pub(crate) fn is_playing(&self, t: &Track) -> bool {
+        t.video_id.is_some() && self.queue.current().is_some_and(|c| c.video_id == t.video_id)
+    }
+
+    pub(crate) fn duration(&self) -> f64 {
+        self.audio.duration().or_else(|| self.queue.current().and_then(|t| t.duration).map(f64::from)).unwrap_or(0.0)
+    }
+
+    fn load_feed(&mut self, refresh: bool) -> Task<Message> {
+        if !matches!(self.feed, Load::Ready(_)) {
+            self.feed = Load::Loading;
+        }
+        let c = self.client.clone();
+        Task::perform(async move { c.feed(refresh).await.map_err(err) }, Message::FeedLoaded)
+    }
+
+    /// Queue one cover (a page's hero art) at `px`, ahead of everything waiting.
+    pub(crate) fn want_cover(&mut self, cover: Option<String>, px: u32) -> Task<Message> {
+        let Some(c) = cover else { return Task::none() };
+        self.covers.want([(c, px)], true);
+        self.pump_covers()
+    }
+
+    /// Queue covers of `tracks` at `px`; `visible` ones go ahead of everything waiting.
+    pub(crate) fn want_covers<'a>(
+        &mut self,
+        tracks: impl IntoIterator<Item = &'a Track>,
+        px: u32,
+        visible: bool,
+    ) -> Task<Message> {
+        let keys = tracks.into_iter().filter_map(|t| t.cover.clone()).map(|c| (c, px));
+        self.covers.want(keys, visible);
+        self.pump_covers()
+    }
+
+    /// Start fetches while fewer than six are in flight. The tint sample shares the slots.
+    fn pump_covers(&mut self) -> Task<Message> {
+        let tasks: Vec<Task<Message>> = self
+            .covers
+            .next_fetches()
+            .into_iter()
+            .map(|key| {
+                let url = self.client.cover_url(&key.0, key.1);
+                if key.1 == PX_TINT {
+                    Task::perform(covers::fetch_tint(url), move |r| Message::TintLoaded(key.0.clone(), r))
+                } else {
+                    Task::perform(covers::fetch(url), move |r| Message::CoverLoaded(key.clone(), r))
+                }
+            })
+            .collect();
+        Task::batch(tasks)
+    }
+
+    /// Covers the current Discover viewport shows, first; then everything else in the feed.
+    fn want_discover_covers(&mut self, all: bool) -> Task<Message> {
+        let Some(feed) = self.feed.ready() else { return Task::none() };
+        let (top, h) = self.discover_view;
+        let per_page = self.cards_per_page() + 1;
+        let mut visible: Vec<(Track, u32)> = Vec::new();
+        let mut rest: Vec<(Track, u32)> = Vec::new();
+        for (si, s) in feed.shelves.iter().enumerate() {
+            let y = self.shelf_y.0.get(si).copied().unwrap_or(0.0);
+            let on_screen = y < top + h && y + th::SHELF + th::SECTION_GAP > top;
+            let (px, items): (u32, Vec<&Track>) = if is_rows_shelf(&s.id) {
+                (PX_SMALL, s.items.iter().take(QUICK_PICKS).collect())
+            } else {
+                let first = self.shelf_page.get(&si).copied().unwrap_or(0);
+                (PX_SHELF, s.items.iter().skip(first).take(per_page).collect())
+            };
+            let dst = if on_screen { &mut visible } else { &mut rest };
+            dst.extend(items.into_iter().map(|t| (t.clone(), px)));
+        }
+        let mut tasks = Vec::new();
+        for (px, front) in [(PX_SMALL, true), (PX_SHELF, true)] {
+            let v: Vec<&Track> = visible.iter().filter(|(_, p)| *p == px).map(|(t, _)| t).collect();
+            tasks.push(self.want_covers(v, px, front));
+        }
+        if all {
+            for px in [PX_SMALL, PX_SHELF] {
+                let r: Vec<&Track> = rest.iter().filter(|(_, p)| *p == px).map(|(t, _)| t).collect();
+                tasks.push(self.want_covers(r, px, false));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// How many 160 px covers fit side by side in the content panel.
+    pub(crate) fn cards_per_page(&self) -> usize {
+        let panel = self.window.width - 2.0 * th::WINDOW_INSET - if self.column_shown() { th::COLUMN_W - th::WINDOW_INSET } else { 0.0 };
+        // The last cover may run into the right inset (the design's sixth cover at 1440 does).
+        let room = panel - th::PANEL_INSET_L + th::SHELF_GAP;
+        ((room / (th::COVER_SHELF + th::SHELF_GAP)).floor() as usize).max(1)
+    }
+
+    /// Quick picks columns as the design's CSS grid sizes them (`repeat(3, 1fr)`, gap 14):
+    /// each column at least as wide as its widest row's content, the rest shared equally.
+    fn layout_quick_cols(&mut self) {
+        let Some(s) = self.feed.ready().and_then(|f| f.shelves.iter().find(|s| is_rows_shelf(&s.id))) else { return };
+        let items: Vec<&Track> = s.items.iter().take(QUICK_PICKS).collect();
+        let mut min = [0.0f32; 3];
+        for (k, t) in items.iter().enumerate() {
+            let text = crate::widgets::text_width(&t.title, th::TITLE).max(crate::widgets::text_width(&t.artist_line(), th::SECONDARY));
+            let time = crate::widgets::text_width(&t.duration.map(|d| crate::widgets::fmt_time(d as f64)).unwrap_or_default(), th::NUM);
+            let row = th::S8 + th::COVER_QUICK + th::S12 + text + th::S12 + time + th::QUICK_PAD_R;
+            min[k % 3] = min[k % 3].max(row.ceil());
+        }
+        let grid = self.panel_width() - (th::PANEL_INSET_L - th::S8) - th::PANEL_INSET_R - 2.0 * th::S14;
+        self.quick_cols = fr_columns(min, grid);
+    }
+
+    /// Width of the content panel (the window less the column and insets).
+    pub(crate) fn panel_width(&self) -> f32 {
+        self.window.width - 2.0 * th::WINDOW_INSET - if self.column_shown() { th::COLUMN_W - th::WINDOW_INSET } else { 0.0 }
+    }
+
+    fn layout_shelves(&mut self) {
+        let Some(feed) = self.feed.ready() else { return };
+        let mut y = th::PAGE_HEAD;
+        let mut ys = Vec::with_capacity(feed.shelves.len());
+        for s in &feed.shelves {
+            ys.push(y);
+            y += shelf_height(&s.id) + th::SECTION_GAP;
+        }
+        self.shelf_y = (ys, y);
+    }
+
+    fn toast(&mut self, text: String) -> Task<Message> {
+        self.toast_seq += 1;
+        let id = self.toast_seq;
+        self.toast = Some((id, text, Instant::now()));
+        self.toast_retry = None;
+        Task::perform(sleep(motion::TOAST_STAY), move |_| Message::ToastExpired(id))
+    }
+
+    /// A toast with Retry and close that stays 6 s (states.png, Error).
+    fn error_toast(&mut self, text: String, retry: Message) -> Task<Message> {
+        self.toast_seq += 1;
+        let id = self.toast_seq;
+        self.toast = Some((id, text, Instant::now()));
+        self.toast_retry = Some(retry);
+        Task::perform(sleep(motion::ERROR_TOAST_STAY), move |_| Message::ToastExpired(id))
+    }
+
+    /// The server stopped answering: show the banner and check `/api/health` every 5 s.
+    fn go_offline(&mut self) {
+        if self.offline.is_none() {
+            self.offline = Some(Offline { next: Instant::now() + Duration::from_secs(th::OFFLINE_RETRY_S), checking: false });
+        }
+    }
+
+    fn check_health_now(&mut self) -> Task<Message> {
+        let Some(o) = &mut self.offline else { return Task::none() };
+        o.checking = true;
+        let c = self.client.clone();
+        Task::perform(async move { c.health().await.map_err(err) }, Message::HealthChecked)
+    }
+
+    /// Fetch the 64 px cover for the playing track and compute its tint off the UI thread,
+    /// through the cover queue (ahead of everything waiting) so it counts toward its limit.
+    fn retint(&mut self) -> Task<Message> {
+        let cover = self.queue.current().and_then(|t| t.cover.clone());
+        if cover == self.tint.cover {
+            return Task::none();
+        }
+        self.tint.cover = cover.clone();
+        match cover {
+            None => {
+                self.set_tint((th::FALLBACK_A, th::FALLBACK_B));
+                Task::none()
+            }
+            Some(c) => {
+                self.covers.want([(c, PX_TINT)], true);
+                self.pump_covers()
+            }
+        }
+    }
+
+    fn set_tint(&mut self, to: (Color, Color)) {
+        let now = Instant::now();
+        self.tint.from = self.tint.now(now);
+        self.tint.to = to;
+        self.tint.start = now;
+    }
+
+    /// Run what the queue asked for.
+    fn run(&mut self, effects: Vec<Effect>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for fx in effects {
+            match fx {
+                Effect::Load { video_id, play, .. } => {
+                    let t0 = Instant::now();
+                    self.audio.load(&self.client.stream_url(&video_id));
+                    if !play {
+                        self.audio.pause();
+                    }
+                    self.position = 0.0;
+                    self.reported_playing = false;
+                    self.track_start = Instant::now();
+                    self.lyric_line = (None, self.track_start);
+                    let next: Vec<Track> = self.upcoming().take(8).cloned().collect();
+                    let cur: Vec<Track> = self.queue.current().cloned().into_iter().collect();
+                    tasks.push(self.want_covers(cur.iter(), PX_LARGE, true));
+                    tasks.push(self.want_covers(cur.iter().chain(&next), PX_SMALL, true));
+                    // Last in, first out of the queue: the tint colours the whole window.
+                    tasks.push(self.retint());
+                    if self.route == Route::NowPlaying {
+                        tasks.push(self.load_lyrics());
+                    }
+                    if self.perf {
+                        eprintln!("perf: track change took {:.2} ms on the UI thread", t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                Effect::Report(track, event) => {
+                    let c = self.client.clone();
+                    tasks.push(Task::perform(async move { c.event(&track, event).await.ok() }, |_| Message::Ignore));
+                }
+                Effect::Prefetch(ids) => {
+                    let c = self.client.clone();
+                    tasks.push(Task::perform(async move { c.prefetch(&ids).await.ok() }, |_| Message::Ignore));
+                }
+                Effect::FetchAutoplay { after, exclude, generation } => {
+                    let c = self.client.clone();
+                    tasks.push(Task::perform(
+                        async move { c.autoplay(&after, &exclude, 10).await.map_err(err) },
+                        move |r| Message::AutoplayLoaded(generation, r),
+                    ));
+                }
+                Effect::Pause => self.audio.pause(),
+                Effect::Stop => {
+                    self.audio.pause();
+                    self.position = 0.0;
+                    tasks.push(self.retint());
+                }
+                Effect::Toast(t) => tasks.push(self.toast(t)),
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Tracks after the playing one.
+    pub(crate) fn upcoming(&self) -> impl Iterator<Item = &Track> {
+        let from = self.queue.current_index().map_or(0, |i| i + 1);
+        self.queue.tracks().iter().skip(from)
+    }
+
+    fn load_lyrics(&mut self) -> Task<Message> {
+        let Some(id) = self.queue.current().and_then(|t| t.video_id.clone()) else { return Task::none() };
+        if self.lyrics.as_ref().is_some_and(|(v, _)| *v == id) {
+            return Task::none();
+        }
+        self.lyrics = Some((id.clone(), Load::Loading));
+        let c = self.client.clone();
+        let id2 = id.clone();
+        Task::perform(async move { c.lyrics(&id).await.map_err(err) }, move |r| Message::LyricsLoaded(id2.clone(), r))
+    }
+
+    fn go(&mut self, route: Route) -> Task<Message> {
+        if route != self.route {
+            self.history.push(std::mem::replace(&mut self.route, route.clone()));
+            self.forward.clear();
+        }
+        self.close_palette();
+        self.enter(route)
+    }
+
+    /// Load what a route shows.
+    fn enter(&mut self, route: Route) -> Task<Message> {
+        self.hover = None;
+        self.menu = None;
+        self.list_view.0 = 0.0;
+        let c = self.client.clone();
+        let reset = operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) });
+        let load = match route {
+            Route::Discover if !matches!(self.feed, Load::Ready(_)) => self.load_feed(false),
+            Route::Album(id) => {
+                self.album = Load::Loading;
+                Task::perform(async move { c.album(&id).await.map_err(err) }, Message::AlbumLoaded)
+            }
+            Route::Artist(id) => {
+                self.artist = Load::Loading;
+                Task::perform(async move { c.artist(&id).await.map_err(err) }, Message::ArtistLoaded)
+            }
+            Route::Playlist(id) => {
+                self.playlist = Load::Loading;
+                Task::perform(async move { c.playlist(&id).await.map_err(err) }, Message::PlaylistLoaded)
+            }
+            Route::Library => {
+                self.library = Load::Loading;
+                Task::perform(async move { c.library(500).await.map_err(err) }, Message::LibraryLoaded)
+            }
+            Route::Likes => {
+                self.unliked.clear();
+                self.likes = Load::Loading;
+                Task::perform(async move { c.likes().await.map_err(err) }, Message::LikesLoaded)
+            }
+            Route::NowPlaying => self.load_lyrics(),
+            // Opening the login page checks the address in the form at once.
+            Route::Login => self.update(Message::CheckHealth(self.health_seq)),
+            Route::Search => self.want_search_covers(),
+            Route::System => {
+                if !matches!(self.status, Load::Ready(_)) {
+                    self.status = Load::Loading;
+                }
+                Task::batch([self.load_status(), self.load_jobs()])
+            }
+            Route::Privacy => {
+                self.permissions = Load::Loading;
+                self.rules = Load::Loading;
+                let c2 = c.clone();
+                Task::batch([
+                    Task::perform(async move { c.permissions().await.map_err(err) }, Message::PermissionsLoaded),
+                    Task::perform(async move { c2.private_rules().await.map_err(err) }, Message::RulesLoaded),
+                ])
+            }
+            Route::Activity => {
+                if !matches!(self.jobs, Load::Ready(_)) {
+                    self.jobs = Load::Loading;
+                }
+                self.load_jobs()
+            }
+            Route::History => {
+                self.history_focus = None;
+                self.history_confirm = false;
+                if !matches!(self.history_list, Load::Ready(_)) {
+                    self.history_list = Load::Loading;
+                }
+                Task::perform(async move { c.history(th::HISTORY_LIMIT).await.map_err(err) }, Message::HistoryLoaded)
+            }
+            Route::Queue => {
+                let t: Vec<Track> = self.queue.tracks().to_vec();
+                self.want_covers(t.iter(), PX_SMALL, true)
+            }
+            _ => Task::none(),
+        };
+        Task::batch([reset, load])
+    }
+
+    fn close_palette(&mut self) {
+        if self.palette.open {
+            self.palette.open = false;
+            self.palette.closed = Some(Instant::now());
+        }
+    }
+
+    fn open_palette(&mut self) -> Task<Message> {
+        if self.offline.is_some() {
+            return Task::none();
+        }
+        let p = &mut self.palette;
+        if !p.open {
+            if self.perf {
+                self.pane_perf = Some(PanePerf { start: Instant::now(), view: Default::default(), frame: None });
+            }
+            p.open = true;
+            p.opened = Instant::now();
+            p.closed = None;
+            p.sel = 0;
+            p.act = 0;
+            p.in_actions = false;
+        }
+        let small: Vec<Track> = self.queue.current().into_iter().chain(self.upcoming().take(3)).cloned().collect();
+        Task::batch([operation::focus(palette_input_id()), self.want_covers(small.iter(), PX_SMALL, true)])
+    }
+
+    fn search(&mut self) -> Task<Message> {
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        let q = self.search_q.trim().to_owned();
+        self.palette.sel = 0;
+        self.palette.act = 0;
+        if let Some(link) = palette::spotify_link(&q) {
+            if self.palette.spotify.as_ref().is_none_or(|(l, _)| *l != link) {
+                self.palette.spotify = Some((link.clone(), Load::Loading));
+                let c = self.client.clone();
+                let l2 = link.clone();
+                return Task::perform(async move { c.spotify(&link).await.map_err(err) }, move |r| {
+                    Message::SpotifyLoaded(l2.clone(), r)
+                });
+            }
+            return Task::none();
+        }
+        self.palette.spotify = None;
+        self.palette.link = palette::youtube_link(&q);
+        if self.palette.link.is_some() && q.contains('/') {
+            // A full YouTube Music link: nothing to search for.
+            self.search = Load::Idle;
+            return Task::none();
+        }
+        if q.is_empty() {
+            self.search = Load::Idle;
+            return Task::none();
+        }
+        if !matches!(self.search, Load::Ready(_)) {
+            self.search = Load::Loading;
+        }
+        let c = self.client.clone();
+        let kind = self.palette.filter.kind();
+        // Debounce: only the latest keystroke after 150 ms reaches the server.
+        Task::perform(
+            async move {
+                sleep(Duration::from_millis(150)).await;
+                match kind {
+                    None => c.search(&q, 12).await.map_err(err),
+                    Some(k) => c.search_kind(&q, k, 20).await.map_err(err).map(|v| match k {
+                        "songs" => SearchAll { songs: v, ..Default::default() },
+                        "albums" => SearchAll { albums: v, ..Default::default() },
+                        _ => SearchAll { artists: v, ..Default::default() },
+                    }),
+                }
+            },
+            move |r| Message::SearchDone(seq, r),
+        )
+    }
+
+    /// Run a pane action on an item; returns the follow-up task.
+    fn act(&mut self, item: PItem, action: Action) -> Task<Message> {
+        let track = item.track(self).cloned();
+        match action {
+            Action::Go(r) => self.go(r),
+            Action::PlayLink => match self.palette.link.clone() {
+                Some(YtLink::Song(id)) => {
+                    self.close_palette();
+                    let c = self.client.clone();
+                    Task::perform(async move { c.track(&id).await.map_err(err) }, Message::LinkTrack)
+                }
+                _ => Task::none(),
+            },
+            Action::Paste => Task::done(Message::PastePrompt),
+            Action::DownloadAll => {
+                let Some((link, _)) = &self.palette.spotify else { return Task::none() };
+                let label = match &self.palette.spotify {
+                    Some((_, Load::Ready(s))) => s.name.clone(),
+                    _ => "Spotify link".into(),
+                };
+                let item = DownloadItem::Spotify(link.clone());
+                self.close_palette();
+                self.update(Message::Download(item, label))
+            }
+            Action::Open => {
+                let Some(t) = track else { return Task::none() };
+                match open_route(&t) {
+                    Some(r) => self.go(r),
+                    None => Task::none(),
+                }
+            }
+            Action::Play => {
+                self.close_palette();
+                match item {
+                    PItem::Queued(i) => self.update(Message::QueueJump(i)),
+                    _ => match track {
+                        Some(t) if t.kind == Kind::Song => {
+                            let list = item.siblings(self);
+                            let at = list.iter().position(|x| x.video_id == t.video_id).unwrap_or(0);
+                            self.update(Message::PlayList(list, at))
+                        }
+                        Some(t) => match open_route(&t) {
+                            Some(r) => self.go(r),
+                            None => Task::none(),
+                        },
+                        None => Task::none(),
+                    },
+                }
+            }
+            Action::PlayNext | Action::AddToQueue => match track {
+                Some(t) => self.update(Message::Enqueue(t, action == Action::PlayNext)),
+                None => Task::none(),
+            },
+            Action::Radio => match track.and_then(|t| t.video_id) {
+                Some(v) => {
+                    self.close_palette();
+                    self.update(Message::Radio(v))
+                }
+                None => Task::none(),
+            },
+            Action::Download => match track {
+                Some(t) => match download_item(&t) {
+                    Some(d) => self.update(Message::Download(d, t.title.clone())),
+                    None => Task::none(),
+                },
+                None => Task::none(),
+            },
+            Action::Like => match track {
+                Some(t) => self.update(Message::Like(t)),
+                None => Task::none(),
+            },
+            Action::GoAlbum => match track.and_then(|t| t.album_id) {
+                Some(id) => self.go(Route::Album(id)),
+                None => Task::none(),
+            },
+            Action::GoArtist => match track.and_then(|t| t.artist_id) {
+                Some(id) => self.go(Route::Artist(id)),
+                None => Task::none(),
+            },
+            Action::Hide => match track {
+                Some(t) => self.update(Message::Hide(t)),
+                None => Task::none(),
+            },
+        }
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.offline.is_some() && needs_server(&message) {
+            return Task::none();
+        }
+        match message {
+            Message::LoginField(f, v) => {
+                match f {
+                    LoginField::Base => {
+                        self.login.0 = v;
+                        self.health_seq += 1;
+                        self.login_health = Load::Idle;
+                        let seq = self.health_seq;
+                        return Task::perform(sleep(HEALTH_AFTER), move |_| Message::CheckHealth(seq));
+                    }
+                    LoginField::Username => self.login.1 = v,
+                    LoginField::Password => self.login.2 = v,
+                }
+                Task::none()
+            }
+            Message::CheckHealth(seq) => {
+                if seq != self.health_seq {
+                    return Task::none();
+                }
+                self.login_health = Load::Loading;
+                let base = self.login.0.trim().to_owned();
+                Task::perform(
+                    async move { Client::new(&base, None).map_err(err)?.health().await.map_err(err) },
+                    move |r| Message::LoginHealth(seq, r),
+                )
+            }
+            Message::LoginHealth(seq, r) => {
+                if seq == self.health_seq {
+                    self.login_health = match r {
+                        Ok(h) if h.ok && h.name == "tapedeck" => Load::Ready(h),
+                        Ok(_) | Err(_) => Load::Failed("No tapedeck server at this address".to_owned()),
+                    };
+                }
+                Task::none()
+            }
+            Message::LoginSubmit => {
+                let (base, user, pass) = (self.login.0.trim().to_owned(), self.login.1.clone(), self.login.2.clone());
+                self.login.3 = None;
+                Task::perform(
+                    async move {
+                        let c = Client::new(&base, None).map_err(err)?;
+                        let l = c.login(&user, &pass).await.map_err(|e| match e {
+                            tapedeck_core::Error::Unauthorized => "Wrong username or password".to_owned(),
+                            tapedeck_core::Error::Status(429) => "Too many tries. Wait 10 minutes.".to_owned(),
+                            e => e.to_string(),
+                        })?;
+                        Ok(Session { base, token: l.token })
+                    },
+                    Message::LoginDone,
+                )
+            }
+            Message::LoginDone(Ok(s)) => {
+                self.store.save(&s);
+                self.client = Client::new(&s.base, Some(s.token)).expect("checked at login");
+                self.login.2.clear();
+                self.route = Route::Discover;
+                Task::batch([self.load_feed(false), self.load_whoami(), self.load_jobs(), self.load_status()])
+            }
+            Message::LoginDone(Err(e)) => {
+                self.login.3 = Some(e);
+                Task::none()
+            }
+            Message::SignOut => {
+                // End the session on the server too, then forget everything this account loaded.
+                self.account = None;
+                let old = self.client.clone();
+                let base = self.login.0.clone();
+                self.store.clear();
+                self.audio.pause();
+                self.client = Client::new(&base, None).unwrap_or_else(|_| old.without_token());
+                self.queue = Queue::default();
+                self.position = 0.0;
+                self.history.clear();
+                self.forward.clear();
+                self.route = Route::Login;
+                self.feed = Load::Idle;
+                self.shelf_y = (Vec::new(), 0.0);
+                self.shelf_page.clear();
+                self.focus = None;
+                self.search_q.clear();
+                self.search = Load::Idle;
+                self.album = Load::Idle;
+                self.artist = Load::Idle;
+                self.playlist = Load::Idle;
+                self.library = Load::Idle;
+                self.library_filter.clear();
+                self.library_shown.clear();
+                self.likes = Load::Idle;
+                self.unliked.clear();
+                self.history_list = Load::Idle;
+                self.history_rows.clear();
+                self.history_focus = None;
+                self.jobs = Load::Idle;
+                self.permissions = Load::Idle;
+                self.rules = Load::Idle;
+                self.status = Load::Idle;
+                self.lyrics = None;
+                self.liked.clear();
+                self.whoami = None;
+                self.menu = None;
+                self.row_errors.clear();
+                self.strip_page.clear();
+                self.covers = Covers::default();
+                self.palette.open = false;
+                self.palette.spotify = None;
+                self.tint.cover = None;
+                self.set_tint((th::FALLBACK_A, th::FALLBACK_B));
+                Task::perform(async move { old.logout().await.ok() }, |_| Message::Ignore)
+            }
+            Message::Go(r) => self.go(r),
+            Message::Back => match self.history.pop() {
+                Some(r) => {
+                    self.forward.push(std::mem::replace(&mut self.route, r.clone()));
+                    self.enter_cached(r)
+                }
+                None => Task::none(),
+            },
+            Message::Forward => match self.forward.pop() {
+                Some(r) => {
+                    self.history.push(std::mem::replace(&mut self.route, r.clone()));
+                    self.enter_cached(r)
+                }
+                None => Task::none(),
+            },
+            Message::RefreshFeed => self.load_feed(true),
+            Message::FeedLoaded(Ok(f)) => {
+                self.feed = Load::Ready(f);
+                self.layout_shelves();
+                self.layout_quick_cols();
+                self.want_discover_covers(true)
+            }
+            Message::FeedLoaded(Err(e)) => self.failed_or_signed_out(e, |a, e| a.feed = Load::Failed(e)),
+            Message::SearchInput(q) => {
+                self.search_q = q;
+                self.search()
+            }
+            Message::SearchDone(seq, r) => {
+                if seq != self.search_seq {
+                    return Task::none();
+                }
+                match r {
+                    Ok(s) => {
+                        let all: Vec<Track> = s.songs.iter().chain(&s.albums).chain(&s.artists).take(24).cloned().collect();
+                        self.search = Load::Ready(s);
+                        // Start on the first song (↵ plays it), as in the design; otherwise the first row.
+                        let items = palette::items(self);
+                        self.palette.sel = items.iter().position(|i| matches!(i, PItem::Song(_))).unwrap_or(0);
+                        self.strip_page.retain(|k, _| !k.starts_with("search-"));
+                        let page = if self.route == Route::Search { self.want_search_covers() } else { Task::none() };
+                        Task::batch([self.want_covers(all.iter(), PX_SMALL, true), self.want_selected_cover(), page])
+                    }
+                    Err(e) => {
+                        self.search = Load::Failed(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::LinkTrack(r) => match r {
+                Ok(t) => self.update(Message::PlayList(vec![t], 0)),
+                Err(e) => self.toast(format!("Can't open that link: {e}")),
+            },
+            Message::AccountMenu(open) => {
+                if !open {
+                    self.account = None;
+                    return Task::none();
+                }
+                self.account = Some(Load::Loading);
+                let c = self.client.clone();
+                Task::perform(async move { c.whoami().await.map_err(err) }, Message::WhoAmILoaded)
+            }
+            Message::WhoAmILoaded(r) => {
+                if let Ok(w) = &r {
+                    self.whoami = Some(w.clone());
+                }
+                if self.account.is_some() {
+                    self.account = Some(r.map_or_else(Load::Failed, Load::Ready));
+                }
+                Task::none()
+            }
+            Message::SpotifyLoaded(link, r) => {
+                if self.palette.spotify.as_ref().is_some_and(|(l, _)| *l == link) {
+                    self.palette.spotify = Some((link, r.map_or_else(Load::Failed, Load::Ready)));
+                }
+                Task::none()
+            }
+            Message::AlbumLoaded(r) => match r {
+                Ok(a) => {
+                    let t = self.want_cover(a.cover.clone(), PX_LARGE);
+                    self.album = Load::Ready(a);
+                    t
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.album = Load::Failed(e)),
+            },
+            Message::ArtistLoaded(r) => match r {
+                Ok(a) => {
+                    // Photo first, then the song rows, then the first page of each shelf.
+                    let n = self.cards_per_page() + 1;
+                    let shelves: Vec<Track> =
+                        a.albums.iter().take(n).chain(a.singles.iter().take(n)).chain(a.related.iter().take(n)).cloned().collect();
+                    let songs = a.songs.clone();
+                    let photo = self.want_cover(a.cover.clone(), PX_LARGE);
+                    self.artist = Load::Ready(a);
+                    self.strip_page.retain(|k, _| !k.starts_with("artist-"));
+                    Task::batch([photo, self.want_covers(songs.iter(), PX_SMALL, true), self.want_covers(shelves.iter(), PX_SHELF, true)])
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.artist = Load::Failed(e)),
+            },
+            Message::PlaylistLoaded(r) => match r {
+                Ok(p) => {
+                    let t = Task::batch([self.want_cover(p.cover.clone(), PX_LARGE), self.want_covers(p.tracks.iter().take(40), PX_SMALL, true)]);
+                    self.playlist = Load::Ready(p);
+                    t
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.playlist = Load::Failed(e)),
+            },
+            Message::LibraryLoaded(r) => match r {
+                Ok(l) => {
+                    self.library_shown = filter_rows(&l, &self.library_filter);
+                    let shown: Vec<Track> = self.library_shown.iter().take(40).cloned().collect();
+                    let t = self.want_covers(shown.iter(), PX_SMALL, true);
+                    self.library = Load::Ready(l);
+                    t
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.library = Load::Failed(e)),
+            },
+            Message::LikesLoaded(r) => match r {
+                Ok(l) => {
+                    let t = self.want_covers(l.iter().take(40), PX_SMALL, true);
+                    self.likes = Load::Ready(l);
+                    t
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.likes = Load::Failed(e)),
+            },
+            Message::LyricsLoaded(id, r) => {
+                if self.lyrics.as_ref().is_some_and(|(v, _)| *v == id) {
+                    self.lyrics = Some((id, r.map_or_else(Load::Failed, Load::Ready)));
+                }
+                Task::none()
+            }
+            Message::CoverLoaded(k, r) => {
+                self.covers.arrived(k, r);
+                self.pump_covers()
+            }
+            Message::TintLoaded(cover, r) => {
+                if self.tint.cover.as_deref() == Some(cover.as_str()) {
+                    self.set_tint(r.ok().flatten().unwrap_or((th::FALLBACK_A, th::FALLBACK_B)));
+                }
+                self.covers.done(&(cover, PX_TINT));
+                self.pump_covers()
+            }
+            Message::PlayList(tracks, i) => {
+                let fx = self.queue.play_list(&tracks, i, self.position);
+                self.run(fx)
+            }
+            Message::PlayNextAll(list) => {
+                if self.queue.current().is_none() {
+                    return self.update(Message::PlayList(list, 0));
+                }
+                // Reverse order, each as "next": the first song ends up first.
+                let mut fx = Vec::new();
+                for t in list.iter().rev() {
+                    fx.extend(self.queue.enqueue(t, true, self.position));
+                }
+                fx.retain(|e| !matches!(e, Effect::Toast(_)));
+                let n = list.len();
+                let c = self.want_covers(list.iter(), PX_SMALL, false);
+                let toast = self.toast(format!("Playing next: {n} song{}", if n == 1 { "" } else { "s" }));
+                Task::batch([self.run(fx), c, toast])
+            }
+            Message::PlayRow(i) => {
+                if let Some(v) = self.list_rows().get(i).and_then(|t| t.video_id.clone()) {
+                    self.row_errors.remove(&v);
+                }
+                let rows = self.list_rows().to_vec();
+                let fx = self.queue.play_list(&rows, i, self.position);
+                self.run(fx)
+            }
+            Message::PlayShelf(si, ii) => {
+                let Some(s) = self.feed.ready().and_then(|f| f.shelves.get(si)) else { return Task::none() };
+                let Some(t) = s.items.get(ii).cloned() else { return Task::none() };
+                if t.kind != Kind::Song {
+                    return match open_route(&t) {
+                        Some(r) => self.go(r),
+                        None => Task::none(),
+                    };
+                }
+                let items = s.items.clone();
+                self.playing_from = Some(s.title.clone());
+                let fx = self.queue.play_list(&items, ii, self.position);
+                self.run(fx)
+            }
+            Message::Enqueue(t, next) => {
+                let fx = self.queue.enqueue(&t, next, self.position);
+                let c = self.want_covers(std::iter::once(&t), PX_SMALL, false);
+                Task::batch([self.run(fx), c])
+            }
+            Message::QueueJump(k) => {
+                let fx = self.queue.jump(k, self.position);
+                self.run(fx)
+            }
+            Message::QueueMove(from, to) => {
+                self.queue.move_item(from, to);
+                Task::none()
+            }
+            Message::QueueRemove(k) => {
+                let fx = self.queue.remove(k, self.audio.is_playing(), self.position);
+                self.run(fx)
+            }
+            Message::QueueClear => {
+                self.queue.clear_upcoming();
+                self.queue_focus = None;
+                Task::none()
+            }
+            Message::Autoplay(on) => {
+                let fx = self.queue.set_autoplay(on);
+                self.run(fx)
+            }
+            Message::Next => {
+                let fx = self.queue.next(self.position);
+                self.run(fx)
+            }
+            Message::Prev => match self.queue.prev(self.position) {
+                Some(fx) => self.run(fx),
+                None => {
+                    self.audio.seek(0.0);
+                    Task::none()
+                }
+            },
+            Message::TogglePlay => {
+                if self.audio.is_playing() {
+                    self.audio.pause();
+                } else if self.queue.current().is_some() {
+                    self.audio.play();
+                }
+                Task::none()
+            }
+            Message::Seek(s) => {
+                self.audio.seek(s);
+                self.position = s;
+                self.seek_drag = None;
+                Task::none()
+            }
+            Message::SeekDrag(s) => {
+                self.seek_drag = Some(s);
+                Task::none()
+            }
+            Message::SeekRelease => match self.seek_drag.take() {
+                Some(s) => self.update(Message::Seek(s)),
+                None => Task::none(),
+            },
+            Message::Volume(v) => {
+                self.volume = v.clamp(0.0, 1.0);
+                self.muted_from = None;
+                self.audio.set_volume(self.volume);
+                self.volume_seq += 1;
+                let seq = self.volume_seq;
+                Task::perform(sleep(VOLUME_SAVE_AFTER), move |_| Message::SaveVolume(seq))
+            }
+            Message::SaveVolume(seq) => {
+                if seq == self.volume_seq {
+                    self.store.save_volume(self.volume);
+                }
+                Task::none()
+            }
+            Message::ToggleMute => {
+                match self.muted_from.take() {
+                    Some(v) => self.volume = v,
+                    None => {
+                        self.muted_from = Some(self.volume);
+                        self.volume = 0.0;
+                    }
+                }
+                self.audio.set_volume(self.volume);
+                Task::none()
+            }
+            Message::Like(t) => {
+                let was = self.is_liked(&t);
+                if let Some(v) = &t.video_id {
+                    self.liked.insert(v.clone(), !was);
+                }
+                // Unliked on the Likes page: the row fades out, then leaves the list.
+                let prune = match &t.video_id {
+                    Some(v) if was && self.route == Route::Likes => {
+                        self.unliked.insert(v.clone(), Instant::now());
+                        Task::perform(sleep(motion::ROW_OUT), |_| Message::LikesPrune)
+                    }
+                    _ => Task::none(),
+                };
+                let c = self.client.clone();
+                let ev = if was { tapedeck_core::Event::Unlike } else { tapedeck_core::Event::Like };
+                let msg = if was { format!("Removed from Likes: {}", t.title) } else { format!("Liked: {}", t.title) };
+                Task::batch([Task::perform(async move { c.event(&t, ev).await.ok() }, |_| Message::Ignore), self.toast(msg), prune])
+            }
+            Message::LikesPrune => {
+                let now = Instant::now();
+                let done: Vec<String> = self.unliked.iter().filter(|(_, s)| now.saturating_duration_since(**s) >= motion::ROW_OUT).map(|(v, _)| v.clone()).collect();
+                if let Load::Ready(l) = &mut self.likes {
+                    l.retain(|t| t.video_id.as_ref().is_none_or(|v| !done.contains(v)));
+                }
+                self.unliked.retain(|v, _| !done.contains(v));
+                self.hover = None;
+                Task::none()
+            }
+            Message::JobsLoaded(r) => match r {
+                Ok(j) => {
+                    self.jobs = Load::Ready(j);
+                    Task::none()
+                }
+                // A failed poll keeps the last list; a failed first load shows on the page.
+                Err(e) if matches!(self.jobs, Load::Ready(_)) => {
+                    let _ = e;
+                    Task::none()
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.jobs = Load::Failed(e)),
+            },
+            Message::JobsPoll(_) => self.load_jobs(),
+            Message::PermissionsLoaded(r) => {
+                self.permissions = r.map_or_else(Load::Failed, Load::Ready);
+                Task::none()
+            }
+            Message::RulesLoaded(r) => {
+                self.rules = r.map_or_else(Load::Failed, Load::Ready);
+                Task::none()
+            }
+            Message::SetPermission(p, on) => {
+                let Load::Ready(perms) = &mut self.permissions else { return Task::none() };
+                set_permission(perms, p, on);
+                let c = self.client.clone();
+                Task::perform(async move { c.set_permission(p, on).await.map_err(err) }, Message::PermissionsSaved)
+            }
+            Message::SetUndo(v) => {
+                let Load::Ready(perms) = &mut self.permissions else { return Task::none() };
+                perms.undo = v.to_owned();
+                let c = self.client.clone();
+                Task::perform(async move { c.set_undo(v).await.map_err(err) }, Message::PermissionsSaved)
+            }
+            Message::PermissionsSaved(r) => match r {
+                Ok(p) => {
+                    self.permissions = Load::Ready(p);
+                    Task::none()
+                }
+                // Show what the server has, and why the change did not stick.
+                Err(e) => Task::batch([self.toast(format!("Not changed: {e}")), self.enter(Route::Privacy)]),
+            },
+            Message::RemoveRule(id) => {
+                if let Load::Ready(rules) = &mut self.rules {
+                    rules.retain(|r| r.id != id);
+                }
+                let c = self.client.clone();
+                Task::perform(async move { c.remove_private_rule(id).await.map(|_| ()).map_err(err) }, Message::RuleRemoved)
+            }
+            Message::RuleRemoved(r) => match r {
+                Ok(()) => Task::none(),
+                Err(e) => Task::batch([self.toast(format!("Rule not removed: {e}")), self.enter(Route::Privacy)]),
+            },
+            Message::StatusLoaded(r) => match r {
+                Ok(s) => {
+                    self.status = Load::Ready(s);
+                    Task::none()
+                }
+                Err(e) if matches!(self.status, Load::Ready(_)) => {
+                    let _ = e;
+                    Task::none()
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.status = Load::Failed(e)),
+            },
+            Message::CheckStream => {
+                self.checking = true;
+                let c = self.client.clone();
+                Task::perform(async move { c.check_stream().await.map_err(err) }, Message::StreamChecked)
+            }
+            Message::StreamChecked(r) => {
+                self.checking = false;
+                match r {
+                    Ok(y) => {
+                        if let Load::Ready(s) = &mut self.status {
+                            s.youtube = Some(y);
+                        }
+                        Task::none()
+                    }
+                    Err(e) => self.toast(format!("Check failed: {e}")),
+                }
+            }
+            Message::RulesReload => {
+                if self.route != Route::Privacy {
+                    return Task::none();
+                }
+                let c = self.client.clone();
+                Task::perform(async move { c.private_rules().await.map_err(err) }, Message::RulesLoaded)
+            }
+            Message::HistoryLoaded(r) => match r {
+                Ok(list) => {
+                    let covers: Vec<String> = list.iter().filter_map(|e| e.cover.clone()).collect();
+                    self.history_list = Load::Ready(list);
+                    self.layout_history();
+                    self.covers.want(covers.into_iter().map(|c| (c, PX_SMALL)), true);
+                    self.pump_covers()
+                }
+                Err(e) => self.failed_or_signed_out(e, |a, e| a.history_list = Load::Failed(e)),
+            },
+            Message::PlayHistory(k) => match self.history_list.ready().and_then(|l| l.get(k)) {
+                Some(e) => {
+                    let t = history_track(e);
+                    self.history_focus = Some(k);
+                    self.update(Message::PlayList(vec![t], 0))
+                }
+                None => Task::none(),
+            },
+            Message::HistoryRemove(id) => {
+                if let Load::Ready(l) = &mut self.history_list {
+                    l.retain(|e| e.id != id);
+                }
+                self.layout_history();
+                self.hover = None;
+                let n = self.history_list.ready().map_or(0, |l| l.len());
+                self.history_focus = self.history_focus.filter(|_| n > 0).map(|f| f.min(n.saturating_sub(1)));
+                let c = self.client.clone();
+                Task::perform(async move { c.remove_history(Some(id)).await.map(|_| ()).map_err(err) }, Message::HistoryChanged)
+            }
+            Message::HistoryClear => {
+                if !self.history_confirm {
+                    self.history_confirm = true;
+                    return Task::none();
+                }
+                self.history_confirm = false;
+                self.history_list = Load::Ready(Vec::new());
+                self.layout_history();
+                self.history_focus = None;
+                let c = self.client.clone();
+                Task::perform(async move { c.remove_history(None).await.map(|_| ()).map_err(err) }, Message::HistoryChanged)
+            }
+            Message::HistoryChanged(r) => match r {
+                Ok(()) => Task::none(),
+                // Show the server's list again, and say why the change did not stick.
+                Err(e) => Task::batch([self.toast(format!("History not changed: {e}")), self.enter(Route::History)]),
+            },
+            Message::LibraryFilter(q) => {
+                self.library_filter = q;
+                self.library_shown = self.library.ready().map(|l| filter_rows(l, &self.library_filter)).unwrap_or_default();
+                self.list_view.0 = 0.0;
+                let shown: Vec<Track> = self.library_shown.iter().take(40).cloned().collect();
+                Task::batch([
+                    operation::scroll_to(list_id(), scrollable::AbsoluteOffset { x: None, y: Some(0.0) }),
+                    self.want_covers(shown.iter(), PX_SMALL, true),
+                ])
+            }
+            Message::Download(item, label) => {
+                let c = self.client.clone();
+                let t = self.toast(format!("Downloading: {label}"));
+                Task::batch([t, Task::perform(async move { c.download(&[item]).await.map_err(err) }, Message::Downloaded)])
+            }
+            Message::DownloadMany(items, label) => {
+                let c = self.client.clone();
+                let t = self.toast(format!("Downloading: {label}"));
+                Task::batch([t, Task::perform(async move { c.download(&items).await.map_err(err) }, Message::Downloaded)])
+            }
+            Message::Downloaded(r) => match r {
+                // The new job shows on Activity and in its badge.
+                Ok(_) => self.load_jobs(),
+                Err(e) => self.toast(format!("Download failed: {e}")),
+            },
+            Message::Radio(v) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.radio(&v).await.map_err(err) }, Message::RadioLoaded)
+            }
+            Message::RadioLoaded(r) => match r {
+                Ok(list) if !list.is_empty() => {
+                    let fx = self.queue.play_list(&list, 0, self.position);
+                    self.run(fx)
+                }
+                Ok(_) => self.toast("No radio for this song".into()),
+                Err(e) => self.toast(format!("Radio failed: {e}")),
+            },
+            Message::Hide(t) => {
+                let Some((kind, key, r#ref)) = palette::hide_rule(&t) else { return Task::none() };
+                let label = if kind == "song" { format!("{} by {}", t.title, t.artist_line()) } else { t.title.clone() };
+                let c = self.client.clone();
+                let l2 = label.clone();
+                let toast = self.toast(format!("Hidden from agents: {label}"));
+                Task::batch([
+                    toast,
+                    Task::perform(
+                        async move { c.add_private_rule(kind, &key, r#ref.as_deref(), &l2).await.map_err(err) },
+                        |r| match r {
+                            Ok(_) => Message::RulesReload,
+                            Err(e) => Message::Downloaded(Err(format!("hide: {e}"))),
+                        },
+                    ),
+                ])
+            }
+            Message::AutoplayLoaded(g, r) => {
+                let fx = match r {
+                    Ok(more) => {
+                        let t = self.want_covers(more.iter(), PX_SMALL, false);
+                        let fx = self.queue.autoplay_arrived(g, more);
+                        return Task::batch([self.run(fx), t]);
+                    }
+                    Err(_) => self.queue.autoplay_failed(g),
+                };
+                self.run(fx)
+            }
+            Message::Tick(now) => {
+                self.now = now;
+                self.tick()
+            }
+            Message::Frame(now) => self.frame(now),
+            Message::Resized(s) => {
+                self.window = s;
+                self.layout_quick_cols();
+                self.want_discover_covers(false)
+            }
+            Message::ToggleColumn => {
+                self.column_hidden = !self.column_hidden;
+                self.layout_quick_cols();
+                Task::none()
+            }
+            Message::Hover(h) => {
+                self.hover = Some(h);
+                Task::none()
+            }
+            Message::Unhover(h) => {
+                if self.hover == Some(h) {
+                    self.hover = None;
+                }
+                Task::none()
+            }
+            Message::DiscoverScrolled(v) => {
+                let before = self.visible_shelves();
+                self.discover_view = (v.absolute_offset().y, v.bounds().height);
+                if self.visible_shelves() != before { self.want_discover_covers(false) } else { Task::none() }
+            }
+            Message::ListScrolled(v) => {
+                self.list_view = (v.absolute_offset().y, v.bounds().height);
+                let (head, row_h) = self.list_geometry();
+                let first = ((self.list_view.0 - head).max(0.0) / row_h) as usize;
+                let n = (self.list_view.1 / row_h) as usize + 2;
+                let rows: Vec<Track> = self.list_rows().iter().skip(first).take(n).cloned().collect();
+                self.want_covers(rows.iter(), PX_SMALL, true)
+            }
+            Message::ShelfPage(si, dir) => {
+                let Some(len) = self.feed.ready().and_then(|f| f.shelves.get(si)).map(|s| s.items.len()) else {
+                    return Task::none();
+                };
+                let step = self.cards_per_page();
+                let cur = self.shelf_page.get(&si).copied().unwrap_or(0);
+                let max = len.saturating_sub(step);
+                let next = if dir > 0 { (cur + step).min(max) } else { cur.saturating_sub(step) };
+                self.shelf_page.insert(si, next);
+                self.want_discover_covers(false)
+            }
+            Message::Focus(f) => {
+                self.focus = f;
+                if let Some((si, ii)) = f {
+                    // Keep the focused cover on the visible page.
+                    let step = self.cards_per_page();
+                    let first = self.shelf_page.get(&si).copied().unwrap_or(0);
+                    if ii < first || ii >= first + step {
+                        self.shelf_page.insert(si, ii.saturating_sub(step - 1).min(ii));
+                    }
+                }
+                Task::none()
+            }
+            Message::NowPlayingTab(t) => {
+                self.np_tab = t;
+                Task::none()
+            }
+            Message::QueueFocus(f) => {
+                self.queue_focus = f;
+                Task::none()
+            }
+            Message::DragStart(from, grab) => {
+                let y = queue_row_y(self, from) + grab;
+                self.drag = Some(Drag { from, grab, y });
+                self.queue_focus = Some(from);
+                Task::none()
+            }
+            Message::DragMove(p) => {
+                if let Some(d) = &mut self.drag {
+                    d.y = p.y;
+                }
+                Task::none()
+            }
+            Message::DragBy(dy) => {
+                if let Some(d) = &mut self.drag {
+                    d.y += dy;
+                }
+                Task::none()
+            }
+            Message::DragEnd => {
+                let Some(d) = self.drag.take() else { return Task::none() };
+                let to = queue_drop_index(self, d);
+                if let Some(to) = to
+                    && to != d.from
+                {
+                    self.queue.move_item(d.from, to);
+                    self.queue_focus = Some(to);
+                }
+                Task::none()
+            }
+            Message::CommandPalette(open) => {
+                if open {
+                    self.open_palette()
+                } else {
+                    self.close_palette();
+                    Task::none()
+                }
+            }
+            Message::PaletteFilter(f) => {
+                self.palette.filter = f;
+                self.search()
+            }
+            Message::PaletteSelect(i) => {
+                self.palette.sel = i;
+                self.palette.in_actions = false;
+                self.palette.act = 0;
+                self.want_selected_cover()
+            }
+            Message::PaletteAction(i) => {
+                self.palette.act = i;
+                self.palette.in_actions = true;
+                self.update(Message::PaletteRun)
+            }
+            Message::PaletteRun => {
+                let items = palette::items(self);
+                let Some(&item) = items.get(self.palette.sel) else { return Task::none() };
+                let actions = palette::actions(self, item);
+                let pick = if self.palette.in_actions {
+                    actions.get(self.palette.act).map(|a| a.action.clone())
+                } else if self.mods.command() && self.mods.shift() {
+                    Some(Action::AddToQueue)
+                } else if self.mods.command() {
+                    Some(Action::PlayNext)
+                } else {
+                    actions.first().map(|a| a.action.clone())
+                };
+                match pick {
+                    Some(a) => self.act(item, a),
+                    None => Task::none(),
+                }
+            }
+            Message::PastePrompt => iced::clipboard::read().map(Message::Pasted),
+            Message::Pasted(text) => match text {
+                Some(t) if !t.trim().is_empty() => {
+                    self.search_q = t.trim().to_owned();
+                    Task::batch([self.search(), operation::focus(palette_input_id())])
+                }
+                _ => self.toast("The clipboard has no link".into()),
+            },
+            Message::Key(e, captured) => self.key(e, captured),
+            Message::ToastExpired(id) => {
+                if self.toast.as_ref().is_some_and(|(t, _, _)| *t == id) {
+                    self.toast = None;
+                    self.toast_retry = None;
+                }
+                Task::none()
+            }
+            Message::ToastClose => {
+                self.toast = None;
+                self.toast_retry = None;
+                Task::none()
+            }
+            Message::RetryPlay => {
+                self.toast = None;
+                self.toast_retry = None;
+                let Some(v) = self.queue.current().and_then(|t| t.video_id.clone()) else { return Task::none() };
+                self.row_errors.remove(&v);
+                self.audio.load(&self.client.stream_url(&v));
+                self.position = 0.0;
+                self.reported_playing = false;
+                Task::none()
+            }
+            Message::OfflineTick(now) => match self.offline {
+                Some(o) if !o.checking && now >= o.next => self.check_health_now(),
+                _ => Task::none(),
+            },
+            Message::RetryNow => self.check_health_now(),
+            Message::HealthChecked(r) => match r {
+                Ok(_) => {
+                    self.offline = None;
+                    let t = self.toast("Connected to the server again".into());
+                    let feed = if matches!(self.feed, Load::Failed(_)) { self.load_feed(false) } else { Task::none() };
+                    let page = self.enter(self.route.clone());
+                    Task::batch([t, feed, page])
+                }
+                Err(_) => {
+                    self.offline = Some(Offline { next: Instant::now() + Duration::from_secs(th::OFFLINE_RETRY_S), checking: false });
+                    Task::none()
+                }
+            },
+            Message::OpenMenu(m) => {
+                self.menu = m;
+                Task::none()
+            }
+            Message::RowAction(i, a) => {
+                self.menu = None;
+                let Some(t) = self.list_rows().get(i).cloned() else { return Task::none() };
+                self.row_act(t, a)
+            }
+            Message::ShelfAction(si, ii, a) => {
+                self.menu = None;
+                let Some(t) = self.feed.ready().and_then(|f| f.shelves.get(si)?.items.get(ii).cloned()) else { return Task::none() };
+                self.row_act(t, a)
+            }
+            Message::StripPage(key, dir) => {
+                let len = self.strip_items(key).len();
+                let step = self.cards_per_page();
+                let cur = self.strip_page.get(key).copied().unwrap_or(0);
+                let next = if dir > 0 { (cur + step).min(len.saturating_sub(step)) } else { cur.saturating_sub(step) };
+                self.strip_page.insert(key, next);
+                let shown: Vec<Track> = self.strip_items(key).iter().skip(next).take(step + 1).cloned().collect();
+                self.want_covers(shown.iter(), PX_SHELF, true)
+            }
+            Message::UndoJob(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.undo_job(id).await.map(|v| v["removed"].as_u64().unwrap_or(0)).map_err(err) }, Message::Undone)
+            }
+            Message::Undone(r) => match r {
+                Ok(n) => {
+                    let t = self.toast(format!("Removed {n} file{}", if n == 1 { "" } else { "s" }));
+                    let reload = if self.route == Route::Library { self.enter(Route::Library) } else { Task::none() };
+                    Task::batch([t, reload, self.load_jobs()])
+                }
+                Err(e) if e.contains("409") => self.toast("That download is still running. Undo it when it ends.".into()),
+                Err(e) => self.toast(format!("Undo failed: {e}")),
+            },
+            Message::Ignore => Task::none(),
+        }
+    }
+
+    /// What a row menu does with its song.
+    fn row_act(&mut self, t: Track, a: RowAct) -> Task<Message> {
+        match a {
+            RowAct::PlayNext => self.update(Message::Enqueue(t, true)),
+            RowAct::AddToQueue => self.update(Message::Enqueue(t, false)),
+            RowAct::Radio => match t.video_id {
+                Some(v) => self.update(Message::Radio(v)),
+                None => Task::none(),
+            },
+            RowAct::GoAlbum => match t.album_id {
+                Some(id) => self.go(Route::Album(id)),
+                None => Task::none(),
+            },
+            RowAct::GoArtist => match t.artist_id {
+                Some(id) => self.go(Route::Artist(id)),
+                None => Task::none(),
+            },
+            RowAct::Hide => self.update(Message::Hide(t)),
+            RowAct::Undo(job) => self.update(Message::UndoJob(job)),
+        }
+    }
+
+    /// Day labels between History entries, from each entry's local day.
+    fn layout_history(&mut self) {
+        let Some(list) = self.history_list.ready() else {
+            self.history_rows.clear();
+            return;
+        };
+        let now = crate::when::now_secs();
+        let today = crate::when::local_day(now, crate::when::utc_offset(now as i64));
+        let mut rows = Vec::with_capacity(list.len() + 8);
+        let mut last = None;
+        for (k, e) in list.iter().enumerate() {
+            let day = crate::when::local_day(e.ts, crate::when::utc_offset(e.ts as i64));
+            if last != Some(day) {
+                rows.push(HRow::Day(crate::when::day_label(day, today)));
+                last = Some(day);
+            }
+            rows.push(HRow::Entry(k));
+        }
+        self.history_rows = rows;
+    }
+
+    /// Covers the Search page shows: song rows, then the top result and the album and artist shelves.
+    fn want_search_covers(&mut self) -> Task<Message> {
+        let Some(s) = self.search.ready() else { return Task::none() };
+        let songs: Vec<Track> = s.songs.clone();
+        let shelf: Vec<Track> = s.artists.iter().take(1).chain(s.albums.iter().take(8)).chain(s.artists.iter().take(8)).cloned().collect();
+        Task::batch([self.want_covers(songs.iter(), PX_SMALL, true), self.want_covers(shelf.iter(), PX_SHELF, true)])
+    }
+
+    /// The cards a named strip shows.
+    pub(crate) fn strip_items(&self, key: &str) -> &[Track] {
+        let s = self.search.ready();
+        let a = self.artist.ready();
+        match key {
+            "search-albums" => s.map_or(&[], |s| s.albums.as_slice()),
+            "search-artists" => s.map_or(&[], |s| s.artists.as_slice()),
+            "artist-albums" => a.map_or(&[], |a| a.albums.as_slice()),
+            "artist-singles" => a.map_or(&[], |a| a.singles.as_slice()),
+            "artist-related" => a.map_or(&[], |a| a.related.as_slice()),
+            _ => &[],
+        }
+    }
+
+    /// The current page is waiting for its data (its skeleton pulses).
+    pub(crate) fn page_loading(&self) -> bool {
+        match &self.route {
+            Route::Search => matches!(self.search, Load::Loading),
+            Route::Album(_) => matches!(self.album, Load::Loading),
+            Route::Artist(_) => matches!(self.artist, Load::Loading),
+            Route::Playlist(_) => matches!(self.playlist, Load::Loading),
+            Route::Library => matches!(self.library, Load::Loading),
+            Route::Likes => matches!(self.likes, Load::Loading),
+            Route::Discover => matches!(self.feed, Load::Loading),
+            _ => false,
+        }
+    }
+
+    /// Height above the first row and the row height of the current list page.
+    pub(crate) fn list_geometry(&self) -> (f32, f32) {
+        match self.route {
+            Route::Album(_) => (th::HERO_BLOCK + th::LIST_HEAD, th::ROW_ALBUM),
+            Route::Playlist(_) => (th::HERO_BLOCK + th::LIST_HEAD, th::ROW),
+            Route::Artist(_) => (th::ARTIST_HERO_BLOCK + th::SHELF_HEAD, th::ROW),
+            Route::Search | Route::Library | Route::Likes => (th::LIST_HEAD, th::ROW),
+            _ => (0.0, th::ROW),
+        }
+    }
+
+    /// Back / forward: show the page again without refetching what is already loaded.
+    fn enter_cached(&mut self, r: Route) -> Task<Message> {
+        self.close_palette();
+        match r {
+            Route::Album(ref id) if self.album.ready().is_some_and(|a| a.album_id == *id) => Task::none(),
+            Route::Artist(ref id) if self.artist.ready().is_some_and(|a| a.artist_id == *id) => Task::none(),
+            Route::Playlist(ref id) if self.playlist.ready().is_some_and(|a| a.playlist_id == *id) => Task::none(),
+            r => self.enter(r),
+        }
+    }
+
+    fn want_selected_cover(&mut self) -> Task<Message> {
+        let items = palette::items(self);
+        let t = items.get(self.palette.sel).and_then(|i| i.track(self)).cloned();
+        self.want_covers(t.iter(), PX_LARGE, true)
+    }
+
+    fn visible_shelves(&self) -> (usize, usize) {
+        let (top, h) = self.discover_view;
+        let ys = &self.shelf_y.0;
+        let first = ys.partition_point(|&y| y + th::SHELF + th::SECTION_GAP <= top);
+        let last = ys.partition_point(|&y| y < top + h);
+        (first, last)
+    }
+
+    /// The list the generic list screen (Library, Likes, Album, ...) shows.
+    pub(crate) fn list_rows(&self) -> &[Track] {
+        match &self.route {
+            Route::Library => &self.library_shown,
+            Route::Likes => self.likes.ready().map_or(&[], |v| v.as_slice()),
+            Route::Album(_) => self.album.ready().map_or(&[], |a| a.tracks.as_slice()),
+            Route::Artist(_) => self.artist.ready().map_or(&[], |a| a.songs.as_slice()),
+            Route::Playlist(_) => self.playlist.ready().map_or(&[], |a| a.tracks.as_slice()),
+            Route::Search => self.search.ready().map_or(&[], |s| s.songs.as_slice()),
+            _ => &[],
+        }
+    }
+
+    /// A 401 anywhere means the token was revoked: go back to sign in.
+    fn failed_or_signed_out(&mut self, e: String, set: impl FnOnce(&mut Self, String)) -> Task<Message> {
+        if e.contains("401") || e.contains("nauthori") {
+            return self.update(Message::SignOut);
+        }
+        // No answer at all: the server is unreachable, not this page.
+        if e.starts_with("network") {
+            self.go_offline();
+        }
+        set(self, e);
+        Task::none()
+    }
+
+    /// Poll the audio backend: position, first audio, 90 % finish, end of track.
+    fn tick(&mut self) -> Task<Message> {
+        self.position = self.audio.position();
+        let mut fx = Vec::new();
+        if !self.reported_playing && self.audio.is_playing() && self.position > 0.0 {
+            self.reported_playing = true;
+            fx.extend(self.queue.on_playing());
+            if let Some(v) = self.queue.current().and_then(|t| t.video_id.clone()) {
+                self.row_errors.remove(&v);
+            }
+        }
+        let dur = self.duration();
+        fx.extend(self.queue.on_progress(self.position, dur));
+        if self.audio.is_finished() {
+            fx.extend(self.queue.on_ended());
+        }
+        // Lyric line change starts its 180 ms highlight.
+        if let Some((_, Load::Ready(Some(l)))) = &self.lyrics {
+            let at = l.line_at(self.position + 0.15);
+            if at != self.lyric_line.0 {
+                self.lyric_line = (at, Instant::now());
+            }
+        }
+        if let Some(e) = self.audio.error() {
+            // The playing song's row turns red with the reason; a toast repeats it with Retry.
+            let cur = self.queue.current().cloned();
+            let why = play_error(&e);
+            if let Some(v) = cur.as_ref().and_then(|t| t.video_id.clone()) {
+                self.row_errors.entry(v).or_insert_with(|| why.to_owned());
+            }
+            let msg = match &cur {
+                Some(t) => format!("Could not play \u{201c}{}\u{201d}. {why}.", t.title),
+                None => format!("Can't play: {e}"),
+            };
+            if self.toast.as_ref().is_none_or(|(_, t, _)| *t != msg) {
+                return Task::batch([self.run(fx), self.error_toast(msg, Message::RetryPlay)]);
+            }
+        }
+        self.run(fx)
+    }
+
+    /// One display frame while something animates (or the scroll benchmark runs).
+    fn frame(&mut self, now: Instant) -> Task<Message> {
+        self.now = now;
+        if let Some(p) = &mut self.pane_perf {
+            match p.frame {
+                None => p.frame = Some(now),
+                Some(f1) => {
+                    let ms = |t: Instant| (t - p.start).as_secs_f64() * 1e3;
+                    let view = p.view.get().map_or(f64::NAN, ms);
+                    eprintln!(
+                        "perf: command pane presented {:.1} ms after ⌘K (pane view started {view:.1}, first frame event {:.1}, next frame event {:.1})",
+                        ms(now), ms(f1), ms(now)
+                    );
+                    self.pane_perf = None;
+                }
+            }
+        }
+        let ready = if self.route == Route::Discover { self.feed.ready().is_some() } else { !self.list_rows().is_empty() };
+        let (target, span) = self.bench_target();
+        let Some(b) = &mut self.bench else { return Task::none() };
+        if b.done || !ready {
+            return Task::none();
+        }
+        let t0 = *b.start.get_or_insert(now);
+        let el = (now - t0).as_secs_f32();
+        b.frames.push(now);
+        if el >= b.secs {
+            b.done = true;
+            report_frames(&b.frames);
+            return iced::exit();
+        }
+        // Down and back up, so a short page still scrolls the whole time.
+        let d = (el * b.px_per_s) % (2.0 * span);
+        let y = if d > span { 2.0 * span - d } else { d };
+        operation::scroll_to(target, scrollable::AbsoluteOffset { x: None, y: Some(y) })
+    }
+
+    /// What the scroll benchmark scrolls, and how far: Discover's shelves, or the rows of a
+    /// list page (Library with 500 songs is the contract's long list).
+    pub(crate) fn bench_target(&self) -> (Id, f32) {
+        if self.route == Route::Discover {
+            return (discover_id(), (self.shelf_y.1 - self.discover_view.1).max(1.0));
+        }
+        let (head, row_h) = self.list_geometry();
+        let total = head + self.list_rows().len() as f32 * row_h;
+        (list_id(), (total - self.list_view.1).max(1.0))
+    }
+
+    /// Something is moving: tint, pane, toast, track change, lyric line.
+    fn animating(&self) -> bool {
+        let now = Instant::now();
+        let within = |start: Instant, d: Duration| now.saturating_duration_since(start) < d;
+        within(self.tint.start, motion::TINT)
+            || (self.palette.open && within(self.palette.opened, motion::PANE_OPEN))
+            || self.palette.closed.is_some_and(|c| within(c, motion::PANE_CLOSE))
+            || self.toast.as_ref().is_some_and(|(_, _, s)| within(*s, motion::TOAST_IN))
+            || within(self.track_start, motion::TRACK_OUT + motion::TRACK_IN)
+            || within(self.lyric_line.1, motion::LYRIC)
+            || self.bench.as_ref().is_some_and(|b| !b.done)
+            || self.page_loading()
+            || self.unliked.values().any(|s| within(*s, motion::ROW_OUT))
+    }
+
+    fn key(&mut self, e: keyboard::Event, captured: bool) -> Task<Message> {
+        let (key, m, repeat) = match e {
+            keyboard::Event::ModifiersChanged(m) => {
+                self.mods = m;
+                return Task::none();
+            }
+            keyboard::Event::KeyPressed { key, modifiers, repeat, .. } => (key, modifiers, repeat),
+            _ => return Task::none(),
+        };
+        self.mods = m;
+        let cmd = m.command();
+        let shift = m.shift();
+        if self.palette.open {
+            return self.palette_key(key, m, captured);
+        }
+        // Keys without ⌘ only act when no text field took them.
+        if captured && !cmd {
+            return Task::none();
+        }
+        match key.as_ref() {
+            K::Character("k") if cmd && !shift => self.open_palette(),
+            K::Character("a") if cmd && shift => match self.selection().and_then(|t| t.album_id) {
+                Some(id) => self.go(Route::Album(id)),
+                None => Task::none(),
+            },
+            K::Character("g") if cmd && shift => match self.selection().and_then(|t| t.artist_id) {
+                Some(id) => self.go(Route::Artist(id)),
+                None => Task::none(),
+            },
+            K::Character("p") if cmd && shift => match self.selection() {
+                Some(t) => self.update(Message::Hide(t)),
+                None => Task::none(),
+            },
+            K::Character("f") if cmd && shift => self.go(Route::NowPlaying),
+            K::Character("f") if cmd && self.route == Route::Library => operation::focus(library_filter_id()),
+            K::Character("1") if cmd => self.go(Route::Discover),
+            K::Character("2") if cmd => self.go(Route::Library),
+            K::Character("3") if cmd => self.go(Route::Likes),
+            K::Character("4") if cmd => self.go(Route::History),
+            K::Character("5") if cmd => self.go(Route::Activity),
+            K::Character("6") if cmd => self.go(Route::Privacy),
+            K::Character("7" | ",") if cmd => self.go(Route::System),
+            K::Character("u") if cmd => self.go(Route::Queue),
+            K::Character("[") if cmd => self.update(Message::Back),
+            K::Character("]") if cmd => self.update(Message::Forward),
+            K::Character("\\") if cmd => self.update(Message::ToggleColumn),
+            K::Character("r") if cmd => self.load_feed(true),
+            K::Character("l") if cmd => match self.selection() {
+                Some(t) => self.update(Message::Like(t)),
+                None => Task::none(),
+            },
+            K::Character("d") if cmd && self.focus.is_none() && self.page_download().is_some() => match self.page_download() {
+                Some((d, label)) => self.update(Message::Download(d, label)),
+                None => Task::none(),
+            },
+            K::Character("d") if cmd => match self.focused_track().and_then(|t| download_item(&t).map(|d| (d, t.title))) {
+                Some((d, label)) => self.update(Message::Download(d, label)),
+                None => Task::none(),
+            },
+            K::Character("e") if cmd && self.focus.is_none() && matches!(self.route, Route::Artist(_)) => {
+                match self.artist.ready().and_then(|a| a.songs.iter().find_map(|t| t.video_id.clone())) {
+                    Some(v) => self.update(Message::Radio(v)),
+                    None => Task::none(),
+                }
+            }
+            K::Character("e") if cmd => match self.focused_track().and_then(|t| t.video_id) {
+                Some(v) => self.update(Message::Radio(v)),
+                None => Task::none(),
+            },
+            K::Named(Named::ArrowUp) if cmd && self.route == Route::Queue && self.queue_focus.is_some() => self.move_focused(-1),
+            K::Named(Named::ArrowDown) if cmd && self.route == Route::Queue && self.queue_focus.is_some() => self.move_focused(1),
+            K::Named(Named::ArrowUp) if cmd => self.update(Message::Volume(self.volume + 0.05)),
+            K::Named(Named::ArrowDown) if cmd => self.update(Message::Volume(self.volume - 0.05)),
+            K::Named(Named::ArrowRight) if cmd => self.update(Message::Next),
+            K::Named(Named::ArrowLeft) if cmd => self.update(Message::Prev),
+            K::Named(Named::Escape) if self.route == Route::NowPlaying => self.update(Message::Back),
+            K::Named(Named::Escape) if self.menu.is_some() => {
+                self.menu = None;
+                Task::none()
+            }
+            K::Named(Named::Escape) => {
+                self.focus = None;
+                self.queue_focus = None;
+                self.history_focus = None;
+                self.history_confirm = false;
+                self.account = None;
+                Task::none()
+            }
+            K::Named(Named::Space) if !repeat => self.update(Message::TogglePlay),
+            K::Named(Named::Enter) => self.enter_key(cmd, shift),
+            K::Named(Named::Delete | Named::Backspace) if self.route == Route::History => {
+                match self.history_focus.and_then(|k| self.history_list.ready()?.get(k)).map(|e| e.id) {
+                    Some(id) => self.update(Message::HistoryRemove(id)),
+                    None => Task::none(),
+                }
+            }
+            K::Named(Named::Delete | Named::Backspace) if self.route == Route::Queue => match self.queue_focus {
+                Some(i) => {
+                    self.queue_focus = None;
+                    self.update(Message::QueueRemove(i))
+                }
+                None => Task::none(),
+            },
+            K::Named(n @ (Named::ArrowUp | Named::ArrowDown | Named::ArrowLeft | Named::ArrowRight)) => self.arrow(n),
+            _ => Task::none(),
+        }
+    }
+
+    fn palette_key(&mut self, key: K, m: Modifiers, _captured: bool) -> Task<Message> {
+        let n_items = palette::items(self).len();
+        match key.as_ref() {
+            K::Named(Named::Escape) => {
+                self.close_palette();
+                Task::none()
+            }
+            K::Character("k") if m.command() => {
+                self.close_palette();
+                Task::none()
+            }
+            K::Named(Named::ArrowDown) => {
+                if self.palette.in_actions {
+                    let n = self.selected_actions_len();
+                    self.palette.act = (self.palette.act + 1).min(n.saturating_sub(1));
+                    Task::none()
+                } else {
+                    self.update(Message::PaletteSelect((self.palette.sel + 1).min(n_items.saturating_sub(1))))
+                }
+            }
+            K::Named(Named::ArrowUp) => {
+                if self.palette.in_actions {
+                    self.palette.act = self.palette.act.saturating_sub(1);
+                    Task::none()
+                } else {
+                    self.update(Message::PaletteSelect(self.palette.sel.saturating_sub(1)))
+                }
+            }
+            K::Named(Named::ArrowRight) if !self.palette.in_actions && n_items > 0 => {
+                self.palette.in_actions = true;
+                self.palette.act = 0;
+                Task::none()
+            }
+            K::Named(Named::ArrowLeft) if self.palette.in_actions => {
+                self.palette.in_actions = false;
+                Task::none()
+            }
+            K::Named(Named::Tab) => {
+                let f = if m.shift() { self.palette.filter.prev() } else { self.palette.filter.next() };
+                self.update(Message::PaletteFilter(f))
+            }
+            // ↵ in the field arrives as the input's submit; with the field blurred it arrives here.
+            K::Named(Named::Enter) if !_captured => self.update(Message::PaletteRun),
+            K::Character(c) if m.command() => {
+                let want = match (c, m.shift()) {
+                    ("e", false) => Action::Radio,
+                    ("d", false) => Action::Download,
+                    ("l", false) => Action::Like,
+                    ("a", true) => Action::GoAlbum,
+                    ("g", true) => Action::GoArtist,
+                    ("p", true) => Action::Hide,
+                    _ => return Task::none(),
+                };
+                let items = palette::items(self);
+                let Some(&item) = items.get(self.palette.sel) else { return Task::none() };
+                if palette::actions(self, item).iter().any(|a| a.action == want) { self.act(item, want) } else { Task::none() }
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn selected_actions_len(&self) -> usize {
+        let items = palette::items(self);
+        items.get(self.palette.sel).map_or(0, |&i| palette::actions(self, i).len())
+    }
+
+    /// What ⌘L, ⇧⌘A, ⇧⌘G and ⇧⌘P act on: the focused row or cover, else the playing song.
+    fn selection(&self) -> Option<Track> {
+        self.focused_track().or_else(|| self.queue.current().cloned())
+    }
+
+    fn focused_track(&self) -> Option<Track> {
+        if self.route == Route::Queue {
+            return self.queue_focus.and_then(|i| self.queue.tracks().get(i)).cloned();
+        }
+        let (si, ii) = self.focus?;
+        self.feed.ready()?.shelves.get(si)?.items.get(ii).cloned()
+    }
+
+    fn move_focused(&mut self, dir: i32) -> Task<Message> {
+        let Some(i) = self.queue_focus else { return Task::none() };
+        let cur = self.queue.current_index().unwrap_or(0);
+        let to = if dir < 0 { i.saturating_sub(1) } else { i + 1 };
+        // Rows stay below the playing track.
+        if to <= cur || to >= self.queue.tracks().len() {
+            return Task::none();
+        }
+        self.queue.move_item(i, to);
+        self.queue_focus = Some(to);
+        Task::none()
+    }
+
+    /// What ⌘D downloads on an album or playlist page with nothing focused: the whole page.
+    pub(crate) fn page_download(&self) -> Option<(DownloadItem, String)> {
+        match &self.route {
+            Route::Album(_) => self.album.ready().map(|a| (DownloadItem::AlbumId(a.album_id.clone()), a.title.clone())),
+            Route::Playlist(_) => self.playlist.ready().map(|p| (DownloadItem::PlaylistId(p.playlist_id.clone()), p.title.clone())),
+            _ => None,
+        }
+    }
+
+    fn enter_key(&mut self, cmd: bool, shift: bool) -> Task<Message> {
+        // ↵ on an album, playlist or artist page plays it from the top.
+        if !cmd && matches!(self.route, Route::Album(_) | Route::Playlist(_) | Route::Artist(_)) && !self.list_rows().is_empty() {
+            return self.update(Message::PlayRow(0));
+        }
+        if self.route == Route::Queue {
+            return match self.queue_focus {
+                Some(i) => self.update(Message::QueueJump(i)),
+                None => Task::none(),
+            };
+        }
+        if self.route == Route::History {
+            return match self.history_focus {
+                Some(k) => self.update(Message::PlayHistory(k)),
+                None => Task::none(),
+            };
+        }
+        let Some((si, ii)) = self.focus else { return Task::none() };
+        let Some(t) = self.focused_track() else { return Task::none() };
+        if cmd {
+            return self.update(Message::Enqueue(t, !shift));
+        }
+        self.update(Message::PlayShelf(si, ii))
+    }
+
+    /// Arrow keys move the focus outline across Discover covers, or rows on the Queue page.
+    fn arrow(&mut self, n: Named) -> Task<Message> {
+        if self.route == Route::History {
+            let len = self.history_list.ready().map_or(0, |l| l.len());
+            if len == 0 {
+                return Task::none();
+            }
+            self.history_focus = Some(match (self.history_focus, n) {
+                (None, _) => 0,
+                (Some(k), Named::ArrowDown) => (k + 1).min(len - 1),
+                (Some(k), Named::ArrowUp) => k.saturating_sub(1),
+                (Some(k), _) => k,
+            });
+            return Task::none();
+        }
+        if self.route == Route::Queue {
+            let start = self.queue.current_index().map_or(0, |i| i + 1);
+            let len = self.queue.tracks().len();
+            if len <= start {
+                return Task::none();
+            }
+            let f = match (self.queue_focus, n) {
+                (None, _) => start,
+                (Some(i), Named::ArrowDown) => (i + 1).min(len - 1),
+                (Some(i), Named::ArrowUp) => i.saturating_sub(1).max(start),
+                (Some(i), _) => i,
+            };
+            self.queue_focus = Some(f);
+            return Task::none();
+        }
+        if self.route != Route::Discover {
+            return Task::none();
+        }
+        let Some(feed) = self.feed.ready() else { return Task::none() };
+        let len = |si: usize| {
+            feed.shelves.get(si).map_or(0, |s| if is_rows_shelf(&s.id) { s.items.len().min(QUICK_PICKS) } else { s.items.len() })
+        };
+        let n_shelves = feed.shelves.len();
+        let next = match (self.focus, n) {
+            (None, _) => (0, 0),
+            (Some((si, ii)), Named::ArrowRight) => (si, (ii + 1).min(len(si).saturating_sub(1))),
+            (Some((si, ii)), Named::ArrowLeft) => (si, ii.saturating_sub(1)),
+            (Some((si, ii)), Named::ArrowDown) if si + 1 < n_shelves => (si + 1, ii.min(len(si + 1).saturating_sub(1))),
+            (Some((si, ii)), Named::ArrowUp) if si > 0 => (si - 1, ii.min(len(si - 1).saturating_sub(1))),
+            (Some(f), _) => f,
+        };
+        let t = self.update(Message::Focus(Some(next)));
+        // Bring the focused shelf into view.
+        let y = self.shelf_y.0.get(next.0).copied().unwrap_or(0.0);
+        let (top, h) = self.discover_view;
+        let scroll = if y < top || y + th::SHELF > top + h {
+            operation::scroll_to(discover_id(), scrollable::AbsoluteOffset { x: None, y: Some((y - th::S12).max(0.0)) })
+        } else {
+            Task::none()
+        };
+        Task::batch([t, scroll, self.want_discover_covers(false)])
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let keys = iced::event::listen_with(|e, status, _| match e {
+            Event::Keyboard(k) => Some(Message::Key(k, status == iced::event::Status::Captured)),
+            // A drag on the Queue page ends wherever the button comes up.
+            Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::DragEnd),
+            Event::Window(window::Event::Resized(s)) => Some(Message::Resized(s)),
+            _ => None,
+        });
+        let mut subs = vec![keys];
+        // Poll audio 20x a second while something is queued; nothing ticks when idle.
+        if self.queue.current().is_some() {
+            subs.push(iced::time::every(Duration::from_millis(50)).map(Message::Tick));
+        }
+        if self.animating() {
+            subs.push(window::frames().map(Message::Frame));
+        }
+        if self.busy_jobs() > 0 {
+            subs.push(iced::time::every(Duration::from_millis(th::JOBS_POLL_MS)).map(Message::JobsPoll));
+        }
+        if self.offline.is_some() {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(Message::OfflineTick));
+        }
+        Subscription::batch(subs)
+    }
+
+    pub fn title(&self) -> String {
+        match self.queue.current() {
+            Some(t) if self.audio.is_playing() => format!("{} · {}", t.title, t.artist_line()),
+            _ => "tapedeck".into(),
+        }
+    }
+}
+
+/// CSS grid `1fr` tracks with an automatic minimum: columns whose content needs more than an
+/// equal share keep their minimum; the others split what is left equally.
+pub(crate) fn fr_columns(min: [f32; 3], avail: f32) -> [f32; 3] {
+    let mut flex = [true; 3];
+    loop {
+        let n = flex.iter().filter(|&&f| f).count();
+        if n == 0 {
+            return min;
+        }
+        let fixed: f32 = (0..3).filter(|&i| !flex[i]).map(|i| min[i]).sum();
+        let share = ((avail - fixed) / n as f32).max(0.0);
+        let mut changed = false;
+        for i in 0..3 {
+            if flex[i] && min[i] > share {
+                flex[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return [0, 1, 2].map(|i| if flex[i] { share } else { min[i] });
+        }
+    }
+}
+
+/// One agent permission in a [`Permissions`] set.
+pub(crate) fn set_permission(p: &mut Permissions, which: Permission, on: bool) {
+    match which {
+        Permission::Library => p.library = on,
+        Permission::Feed => p.feed = on,
+        Permission::Likes => p.likes = on,
+        Permission::Download => p.download = on,
+        Permission::Jobs => p.jobs = on,
+    }
+}
+
+/// A History entry as a playable track.
+pub(crate) fn history_track(e: &HistoryEntry) -> Track {
+    Track {
+        title: e.title.clone(),
+        artists: e.artist.clone().into_iter().collect(),
+        album: e.album.clone(),
+        video_id: e.video_id.clone(),
+        cover: e.cover.clone(),
+        ..Default::default()
+    }
+}
+
+/// Height of one Discover shelf (without the gap after it).
+pub(crate) fn shelf_height(id: &str) -> f32 {
+    if is_rows_shelf(id) { th::SHELF_HEAD + 3.0 * th::QUICK_ROW } else { th::SHELF }
+}
+
+/// Where an album, artist or playlist item opens.
+pub(crate) fn open_route(t: &Track) -> Option<Route> {
+    match t.kind {
+        Kind::Album => t.album_id.clone().map(Route::Album),
+        Kind::Artist => t.artist_id.clone().map(Route::Artist),
+        Kind::Playlist => t.playlist_id.clone().map(Route::Playlist),
+        Kind::Song => None,
+    }
+}
+
+pub(crate) fn download_item(t: &Track) -> Option<DownloadItem> {
+    match t.kind {
+        Kind::Song => t.video_id.clone().map(DownloadItem::VideoId),
+        Kind::Album => t.album_id.clone().map(DownloadItem::AlbumId),
+        Kind::Playlist => t.playlist_id.clone().map(DownloadItem::PlaylistId),
+        Kind::Artist => None,
+    }
+}
+
+/// Queue page geometry (list coordinates): "Now playing" label and row, "Next up" label, then rows.
+pub(crate) const QUEUE_LIST_TOP: f32 = th::QUEUE_NOW_LABEL + th::ROW + th::DAY_LABEL;
+
+/// Top y of queue track `k` (k after the playing one) in list coordinates.
+pub(crate) fn queue_row_y(app: &App, k: usize) -> f32 {
+    let start = app.queue.current_index().map_or(0, |i| i + 1);
+    QUEUE_LIST_TOP + (k.saturating_sub(start)) as f32 * th::QUEUE_ROW
+}
+
+/// Final index for a dragged row, from the pointer y (rows stay after the playing one,
+/// and before the Autoplay rows).
+pub(crate) fn queue_drop_index(app: &App, d: Drag) -> Option<usize> {
+    let start = app.queue.current_index().map_or(0, |i| i + 1);
+    let upcoming = app.manual_upcoming();
+    if upcoming == 0 {
+        return None;
+    }
+    let top = d.y - d.grab;
+    let slot = ((top - QUEUE_LIST_TOP) / th::QUEUE_ROW).round().max(0.0) as usize;
+    Some(start + slot.min(upcoming - 1))
+}
+
+fn report_frames(frames: &[Instant]) {
+    // Same as player/spike: skip the first 30 frames, then avg / p50 / p99 / max.
+    let mut d: Vec<f64> = frames.windows(2).skip(30).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0).collect();
+    if d.is_empty() {
+        println!("bench: no frames measured");
+        return;
+    }
+    let avg = d.iter().sum::<f64>() / d.len() as f64;
+    d.sort_by(|a, b| a.total_cmp(b));
+    let p = |q: f64| d[((d.len() - 1) as f64 * q) as usize];
+    let over = d.iter().filter(|&&x| x > 2.0 * p(0.5)).count();
+    println!(
+        "bench: frames {} | avg {:.2} ms ({:.0} fps) | p50 {:.2} | p99 {:.2} | max {:.2} ms | frames over 2x median: {}",
+        d.len(),
+        avg,
+        1000.0 / avg,
+        p(0.5),
+        p(0.99),
+        d[d.len() - 1],
+        over
+    );
+}
+
+async fn sleep(d: Duration) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // iced's `tokio` feature provides the runtime.
+        let (tx, rx) = iced::futures::channel::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(d);
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = d;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// What the app asked the audio backend to do.
+    #[derive(Default)]
+    pub(crate) struct Calls {
+        pub seeks: Vec<f64>,
+        pub volumes: Vec<f32>,
+        pub loads: usize,
+    }
+
+    struct FakeAudio(Rc<RefCell<Calls>>);
+
+    impl AudioBackend for FakeAudio {
+        fn load(&mut self, _: &str) {
+            self.0.borrow_mut().loads += 1;
+        }
+        fn play(&mut self) {}
+        fn pause(&mut self) {}
+        fn seek(&mut self, s: f64) {
+            self.0.borrow_mut().seeks.push(s);
+        }
+        fn set_volume(&mut self, v: f32) {
+            self.0.borrow_mut().volumes.push(v);
+        }
+        fn position(&self) -> f64 {
+            0.0
+        }
+        fn duration(&self) -> Option<f64> {
+            Some(200.0)
+        }
+        fn is_playing(&self) -> bool {
+            true
+        }
+        fn is_finished(&self) -> bool {
+            false
+        }
+        fn error(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[derive(Default)]
+    struct Store {
+        volume: Option<f32>,
+        saved: Rc<RefCell<Vec<f32>>>,
+    }
+
+    impl SessionStore for Store {
+        fn load(&self) -> Option<Session> {
+            // Nothing listens here; tasks are built but never run in these tests.
+            Some(Session { base: "http://127.0.0.1:9".into(), token: "t".into() })
+        }
+        fn save(&self, _: &Session) {}
+        fn clear(&self) {}
+        fn volume(&self) -> Option<f32> {
+            self.volume
+        }
+        fn save_volume(&self, v: f32) {
+            self.saved.borrow_mut().push(v);
+        }
+    }
+
+    fn test_app() -> (App, Rc<RefCell<Calls>>) {
+        test_app_with(Store::default())
+    }
+
+    fn test_app_with(store: Store) -> (App, Rc<RefCell<Calls>>) {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        let (app, _) = App::new("http://127.0.0.1:9", Box::new(store), Box::new(FakeAudio(calls.clone())));
+        (app, calls)
+    }
+
+    fn song(id: &str, cover: &str) -> Track {
+        Track { title: id.into(), video_id: Some(id.into()), cover: Some(cover.into()), ..Default::default() }
+    }
+
+    fn press(c: &str, m: Modifiers) -> Message {
+        Message::Key(
+            keyboard::Event::KeyPressed {
+                key: K::Character(c.into()),
+                modified_key: K::Character(c.into()),
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: m,
+                text: None,
+                repeat: false,
+            },
+            false,
+        )
+    }
+
+    #[test]
+    fn shift_cmd_k_does_not_open_the_pane() {
+        let (mut app, _) = test_app();
+        let _ = app.update(press("k", Modifiers::COMMAND | Modifiers::SHIFT));
+        assert!(!app.palette.open);
+        let _ = app.update(press("k", Modifiers::COMMAND));
+        assert!(app.palette.open);
+    }
+
+    #[test]
+    fn go_and_hide_shortcuts_work_outside_the_pane() {
+        let (mut app, _) = test_app();
+        let t = Track { album_id: Some("MPREb_a".into()), artist_id: Some("UCx".into()), ..song("v1", "c") };
+        let _ = app.update(Message::PlayList(vec![t], 0));
+        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+        let _ = app.update(press("a", cs));
+        assert_eq!(app.route, Route::Album("MPREb_a".into()));
+        let _ = app.update(press("g", cs));
+        assert_eq!(app.route, Route::Artist("UCx".into()));
+        let _ = app.update(press("p", cs));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t.starts_with("Hidden from agents")));
+    }
+
+    #[test]
+    fn number_shortcuts_open_every_page() {
+        let (mut app, _) = test_app();
+        for (k, want) in [
+            ("4", Route::History),
+            ("5", Route::Activity),
+            ("6", Route::Privacy),
+            ("7", Route::System),
+            ("1", Route::Discover),
+            (",", Route::System),
+            ("2", Route::Library),
+            ("3", Route::Likes),
+        ] {
+            let _ = app.update(press(k, Modifiers::COMMAND));
+            assert_eq!(app.route, want, "⌘{k}");
+        }
+    }
+
+    #[test]
+    fn youtube_music_links_open_from_the_pane() {
+        for (q, want) in [
+            ("https://music.youtube.com/browse/MPREb_abc123", Route::Album("MPREb_abc123".into())),
+            ("https://music.youtube.com/channel/UCabcdefghijklmnopqrstuv", Route::Artist("UCabcdefghijklmnopqrstuv".into())),
+            ("https://music.youtube.com/playlist?list=PLx1y2&si=q", Route::Playlist("PLx1y2".into())),
+            ("MPREb_abc123", Route::Album("MPREb_abc123".into())),
+        ] {
+            let (mut app, _) = test_app();
+            let _ = app.update(Message::CommandPalette(true));
+            let _ = app.update(Message::SearchInput(q.into()));
+            let _ = app.update(Message::PaletteRun);
+            assert_eq!(app.route, want, "{q}");
+        }
+    }
+
+    #[test]
+    fn starts_at_half_volume_without_a_saved_one() {
+        let (app, calls) = test_app();
+        assert_eq!(app.volume, 0.5);
+        assert_eq!(calls.borrow().volumes.last(), Some(&0.5));
+    }
+
+    #[test]
+    fn saved_volume_comes_back_and_a_drag_saves_once() {
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let (mut app, calls) = test_app_with(Store { volume: Some(0.3), saved: saved.clone() });
+        assert_eq!(app.volume, 0.3);
+        assert_eq!(calls.borrow().volumes.last(), Some(&0.3));
+        let _ = app.update(Message::Volume(0.2));
+        let _ = app.update(Message::Volume(0.25));
+        // The first change's timer fires after a newer change: nothing is written.
+        let _ = app.update(Message::SaveVolume(1));
+        assert!(saved.borrow().is_empty());
+        let _ = app.update(Message::SaveVolume(2));
+        assert_eq!(*saved.borrow(), [0.25]);
+    }
+
+    #[test]
+    fn dragging_the_seek_rail_seeks_once_on_release() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        for i in 0..10 {
+            let _ = app.update(crate::widgets::seek_moved(10.0 + i as f64));
+        }
+        assert!(calls.borrow().seeks.is_empty(), "seeked {} times during the drag", calls.borrow().seeks.len());
+        assert_eq!(app.shown_position(), 19.0);
+        let _ = app.update(Message::SeekRelease);
+        assert_eq!(calls.borrow().seeks, [19.0]);
+        assert_eq!(app.shown_position(), 19.0);
+        // A second release with no drag in between seeks nothing more.
+        let _ = app.update(Message::SeekRelease);
+        assert_eq!(calls.borrow().seeks.len(), 1);
+    }
+
+    #[test]
+    fn row_menus_act_on_their_row() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::LibraryLoaded(Ok((0..5).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let _ = app.update(Message::PlayRow(0));
+        let _ = app.update(Message::OpenMenu(Some(Menu::Row(3))));
+        let _ = app.view();
+        let _ = app.update(Message::RowAction(3, RowAct::PlayNext));
+        assert_eq!(app.menu, None);
+        let ids: Vec<&str> = app.queue.tracks().iter().filter_map(|t| t.video_id.as_deref()).collect();
+        assert_eq!(&ids[..2], ["r0", "r3"]);
+        // Undo answers: files removed, or 409 while the job still runs.
+        let _ = app.update(Message::Undone(Ok(2)));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Removed 2 files"));
+        let _ = app.update(Message::Undone(Err("server said 409".into())));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t.starts_with("That download is still running")));
+    }
+
+    fn search_result() -> SearchAll {
+        let artist = Track { title: "Don Toliver".into(), kind: Kind::Artist, artist_id: Some("UCd".into()), ..Default::default() };
+        let album = Track { title: "Love Sick".into(), kind: Kind::Album, album_id: Some("MPREa".into()), ..Default::default() };
+        SearchAll { songs: (0..6).map(|i| song(&format!("s{i}"), "c")).collect(), albums: vec![album; 9], artists: vec![artist; 3] }
+    }
+
+    #[test]
+    fn search_page_shows_results_and_strips_page() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SearchInput("don".into()));
+        let _ = app.update(Message::SearchDone(1, Ok(search_result())));
+        // The pane offers the Search page after the results.
+        let items = palette::items(&app);
+        assert_eq!(&items[items.len() - 2..], [PItem::ShowAll, PItem::Import]);
+        let _ = app.update(Message::Go(Route::Search));
+        assert_eq!(app.route, Route::Search);
+        let _ = app.view();
+        // The album strip pages by a page of cards and stops at the last full page.
+        let _ = app.update(Message::StripPage("search-albums", 1));
+        let step = app.cards_per_page();
+        assert_eq!(app.strip_page.get("search-albums"), Some(&(9 - step).min(step)));
+        let _ = app.update(Message::StripPage("search-albums", -1));
+        assert_eq!(app.strip_page.get("search-albums"), Some(&0));
+        // Each kind filter draws (songs as rows, albums and artists as a grid).
+        for f in [Filter::Songs, Filter::Albums, Filter::Artists] {
+            app.palette.filter = f;
+            let _ = app.view();
+        }
+        // No results.
+        let _ = app.update(Message::SearchInput("zzzz".into()));
+        let _ = app.update(Message::SearchDone(2, Ok(SearchAll::default())));
+        let _ = app.view();
+    }
+
+    fn album() -> Album {
+        Album {
+            album_id: "MPREa".into(),
+            title: "HARDSTONE PSYCHO".into(),
+            year: Some("2024".into()),
+            artists: vec!["Don Toliver".into()],
+            cover: Some("hero".into()),
+            tracks: (0..20)
+                .map(|i| Track { duration: Some(180), artist_id: Some("UCd".into()), owned: i == 1, ..song(&format!("a{i}"), "c") })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn album_page_plays_queues_and_downloads_the_album() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Album("MPREa".into())));
+        let _ = app.view();
+        let _ = app.update(Message::AlbumLoaded(Ok(album())));
+        // The hero cover is fetched first.
+        assert!(app.covers.is_in_flight(&("hero".into(), PX_LARGE)));
+        let _ = app.view();
+        // ↵ plays the album from track 1.
+        let _ = app.update(Message::Key(
+            keyboard::Event::KeyPressed {
+                key: K::Named(Named::Enter),
+                modified_key: K::Named(Named::Enter),
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::default(),
+                text: None,
+                repeat: false,
+            },
+            false,
+        ));
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("a0"));
+        let _ = app.view();
+        // ⌘D downloads the whole album.
+        let _ = app.update(press("d", Modifiers::COMMAND));
+        assert!(app.toast.as_ref().is_some_and(|(_, t, _)| t == "Downloading: HARDSTONE PSYCHO"));
+    }
+
+    #[test]
+    fn play_next_all_keeps_the_page_order() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::PlayList(vec![song("now", "c"), song("later", "c")], 0));
+        let _ = app.update(Message::PlayNextAll(vec![song("p1", "c"), song("p2", "c"), song("p3", "c")]));
+        let ids: Vec<&str> = app.queue.tracks().iter().filter_map(|t| t.video_id.as_deref()).collect();
+        assert_eq!(ids, ["now", "p1", "p2", "p3", "later"]);
+    }
+
+    #[test]
+    fn artist_page_loads_its_photo_and_shelves() {
+        let (mut app, _) = test_app();
+        let card = |i: usize| Track { title: format!("al{i}"), kind: Kind::Album, album_id: Some(format!("MPRE{i}")), cover: Some(format!("al{i}")), ..Default::default() };
+        let a = Artist {
+            artist_id: "UCd".into(),
+            name: "Don Toliver".into(),
+            cover: Some("photo".into()),
+            songs: (0..5).map(|i| song(&format!("s{i}"), "c")).collect(),
+            albums: (0..10).map(card).collect(),
+            singles: Vec::new(),
+            related: Vec::new(),
+        };
+        let _ = app.update(Message::Go(Route::Artist("UCd".into())));
+        let _ = app.view();
+        let _ = app.update(Message::ArtistLoaded(Ok(a)));
+        assert!(app.covers.is_in_flight(&("photo".into(), PX_LARGE)));
+        let _ = app.view();
+        let _ = app.update(Message::StripPage("artist-albums", 1));
+        assert_eq!(app.strip_page.get("artist-albums"), Some(&4));
+        let _ = app.view();
+        // ↵ plays the top songs.
+        let _ = app.update(Message::PlayRow(0));
+        assert_eq!(app.queue.current().and_then(|t| t.video_id.as_deref()), Some("s0"));
+    }
+
+    #[test]
+    fn library_filter_matches_title_artist_and_album() {
+        let rows = vec![
+            Track { title: "Let It Happen".into(), artists: vec!["Tame Impala".into()], album: Some("Currents".into()), ..song("a", "c") },
+            Track { title: "Nangs".into(), artists: vec!["Tame Impala".into()], album: Some("Currents".into()), ..song("b", "c") },
+            Track { title: "BAD!".into(), artists: vec!["XXXTENTACION".into()], album: Some("Skins".into()), ..song("c", "c") },
+        ];
+        let titles = |q: &str| filter_rows(&rows, q).into_iter().map(|t| t.title).collect::<Vec<_>>();
+        assert_eq!(titles("nangs"), ["Nangs"]);
+        assert_eq!(titles("TAME"), ["Let It Happen", "Nangs"]);
+        assert_eq!(titles("skins"), ["BAD!"]);
+        assert_eq!(titles("  "), ["Let It Happen", "Nangs", "BAD!"]);
+        // The Library page plays from the filtered rows.
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::LibraryLoaded(Ok(rows.clone())));
+        let _ = app.update(Message::LibraryFilter("skins".into()));
+        let _ = app.view();
+        let _ = app.update(Message::PlayRow(0));
+        assert_eq!(app.queue.current().map(|t| t.title.as_str()), Some("BAD!"));
+        let _ = app.update(Message::LibraryFilter("nothing like this".into()));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn unliking_on_likes_fades_the_row_then_drops_it() {
+        let (mut app, _) = test_app();
+        let liked = |id: &str| Track { liked: true, ..song(id, "c") };
+        let _ = app.update(Message::Go(Route::Likes));
+        let _ = app.update(Message::LikesLoaded(Ok(vec![liked("l1"), liked("l2")])));
+        let _ = app.update(Message::Like(liked("l1")));
+        assert!(app.unliked.contains_key("l1"));
+        let _ = app.view();
+        // Still there while it fades.
+        let _ = app.update(Message::LikesPrune);
+        assert_eq!(app.likes.ready().map(|l| l.len()), Some(2));
+        // After the fade it leaves the list.
+        app.unliked.insert("l1".into(), Instant::now() - motion::ROW_OUT);
+        let _ = app.update(Message::LikesPrune);
+        assert_eq!(app.likes.ready().map(|l| l.iter().map(|t| t.title.as_str()).collect::<Vec<_>>()), Some(vec!["l2"]));
+    }
+
+    fn entry(id: i64, ts: f64) -> HistoryEntry {
+        HistoryEntry {
+            id,
+            ts,
+            video_id: Some(format!("h{id}")),
+            title: format!("song {id}"),
+            artist: Some("A".into()),
+            album: None,
+            cover: Some(format!("c{id}")),
+            event: "finish".into(),
+        }
+    }
+
+    #[test]
+    fn history_groups_days_and_removes_rows() {
+        let (mut app, _) = test_app();
+        let now = crate::when::now_secs();
+        let _ = app.update(Message::Go(Route::History));
+        let _ = app.view();
+        let _ = app.update(Message::HistoryLoaded(Ok(vec![entry(3, now), entry(2, now - 1.0), entry(1, now - 3.0 * 86_400.0)])));
+        assert_eq!(app.history_rows.len(), 5);
+        assert_eq!(app.history_rows[0], HRow::Day("Today".into()));
+        assert!(matches!(&app.history_rows[3], HRow::Day(d) if d != "Today" && d != "Yesterday"));
+        let _ = app.view();
+        // Arrow keys focus entries; Delete removes the focused one.
+        let arrow = |n: Named| {
+            Message::Key(
+                keyboard::Event::KeyPressed {
+                    key: K::Named(n),
+                    modified_key: K::Named(n),
+                    physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                    location: keyboard::Location::Standard,
+                    modifiers: Modifiers::default(),
+                    text: None,
+                    repeat: false,
+                },
+                false,
+            )
+        };
+        let _ = app.update(arrow(Named::ArrowDown));
+        let _ = app.update(arrow(Named::ArrowDown));
+        assert_eq!(app.history_focus, Some(1));
+        let _ = app.update(arrow(Named::Delete));
+        let ids: Vec<i64> = app.history_list.ready().unwrap().iter().map(|e| e.id).collect();
+        assert_eq!(ids, [3, 1]);
+        // Clear asks once, then clears.
+        let _ = app.update(Message::HistoryClear);
+        assert!(app.history_confirm && app.history_list.ready().is_some_and(|l| l.len() == 2));
+        let _ = app.update(Message::HistoryClear);
+        assert!(app.history_list.ready().is_some_and(|l| l.is_empty()) && app.history_rows.is_empty());
+        let _ = app.view();
+    }
+
+    fn jobs() -> Vec<Job> {
+        let job = |id: i64, status: &str, done: u32, failed: u32, actor: &str| Job {
+            id,
+            status: status.into(),
+            label: Some(format!("job {id}")),
+            actor: Some(actor.into()),
+            total: 20,
+            done,
+            failed,
+            created: Some("2026-12-02T21:10:00.000000+00:00".into()),
+            finished: (status != "running" && status != "queued").then(|| "2026-12-02T21:14:00+00:00".into()),
+        };
+        vec![job(6, "running", 7, 0, "owner"), job(5, "queued", 0, 0, "agent"), job(4, "failed", 18, 2, "owner"), job(3, "done", 20, 0, "agent"), job(2, "undone", 1, 0, "agent")]
+    }
+
+    #[test]
+    fn activity_counts_busy_jobs_and_polls_only_then() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Activity));
+        let _ = app.view();
+        let _ = app.update(Message::JobsLoaded(Ok(jobs())));
+        assert_eq!(app.busy_jobs(), 2);
+        let _ = app.view();
+        // A failed poll keeps the list on screen.
+        let _ = app.update(Message::JobsLoaded(Err("network: timed out".into())));
+        assert_eq!(app.busy_jobs(), 2);
+        // Nothing left to wait for: no poll, no badge.
+        let done: Vec<Job> = jobs().into_iter().filter(|j| j.status != "running" && j.status != "queued").collect();
+        let _ = app.update(Message::JobsLoaded(Ok(done)));
+        assert_eq!(app.busy_jobs(), 0);
+        let _ = app.view();
+    }
+
+    #[test]
+    fn privacy_toggles_change_one_key_and_rules_go() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Privacy));
+        let _ = app.view();
+        let perms = Permissions { library: true, feed: false, likes: true, download: false, jobs: true, undo: "own".into() };
+        let _ = app.update(Message::PermissionsLoaded(Ok(perms)));
+        let rule = |id: i64, kind: &str| PrivateRule { id, kind: kind.into(), key: format!("k{id}"), r#ref: None, label: Some(format!("rule {id}")), created: None };
+        let _ = app.update(Message::RulesLoaded(Ok(vec![rule(1, "song"), rule(2, "artist"), rule(3, "album")])));
+        let _ = app.view();
+        let _ = app.update(Message::SetPermission(Permission::Feed, true));
+        let _ = app.update(Message::SetUndo("all"));
+        let p = app.permissions.ready().unwrap();
+        assert!(p.feed && p.library && !p.download && p.undo == "all");
+        let _ = app.update(Message::RemoveRule(2));
+        assert_eq!(app.rules.ready().unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [1, 3]);
+        // An agent token gets 403 for the rules: the page still draws, read-only.
+        let _ = app.update(Message::RulesLoaded(Err("server said 403".into())));
+        let _ = app.view();
+    }
+
+    fn status(youtube: bool) -> Status {
+        Status {
+            version: "0.2.0".into(),
+            yt_dlp: Some("2026.10.26".into()),
+            downloads: Some(2),
+            queue: 1,
+            navidrome: true,
+            feed_age: Some(240),
+            youtube: Some(YoutubeReach { youtube: Some(youtube), at: Some(crate::when::now_secs() - 720.0), detail: Some("HTTP Error 403: Forbidden".into()) }),
+            permissions: None,
+            private_rules: Some(3),
+            events: Some(214),
+            library: Some("/music/tapedeck".into()),
+        }
+    }
+
+    #[test]
+    fn system_page_and_the_youtube_banner() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::System));
+        let _ = app.view();
+        let _ = app.update(Message::StatusLoaded(Ok(status(true))));
+        assert_eq!(app.youtube_blocked(), None);
+        let _ = app.view();
+        let _ = app.update(Message::CheckStream);
+        assert!(app.checking);
+        let blocked = YoutubeReach { youtube: Some(false), at: Some(crate::when::now_secs()), detail: Some("HTTP Error 403: Forbidden".into()) };
+        let _ = app.update(Message::StreamChecked(Ok(blocked)));
+        assert!(!app.checking);
+        assert_eq!(app.youtube_blocked().as_deref(), Some("HTTP Error 403: Forbidden"));
+        let _ = app.view();
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn login_checks_the_address_after_typing_stops() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::SignOut);
+        assert_eq!(app.route, Route::Login);
+        let _ = app.update(Message::LoginField(LoginField::Base, "http://192.168.1.2".into()));
+        let _ = app.update(Message::LoginField(LoginField::Base, "http://192.168.1.20:4540".into()));
+        // The first keystroke's timer fires after a newer one: no check starts.
+        let _ = app.update(Message::CheckHealth(1));
+        assert!(matches!(app.login_health, Load::Idle));
+        let _ = app.update(Message::CheckHealth(2));
+        assert!(matches!(app.login_health, Load::Loading));
+        // An old answer is dropped; the latest one shows.
+        let ok = || Health { ok: true, name: "tapedeck".into(), version: Some("0.2.0".into()) };
+        let _ = app.update(Message::LoginHealth(1, Ok(ok())));
+        assert!(matches!(app.login_health, Load::Loading));
+        let _ = app.update(Message::LoginHealth(2, Ok(ok())));
+        assert!(app.login_health.ready().is_some_and(|h| h.version.as_deref() == Some("0.2.0")));
+        let _ = app.view();
+        let _ = app.update(Message::LoginField(LoginField::Base, "http://nothing".into()));
+        let _ = app.update(Message::LoginHealth(3, Err("network: refused".into())));
+        assert!(matches!(&app.login_health, Load::Failed(e) if e == "No tapedeck server at this address"));
+        app.login.3 = Some("Wrong username or password".into());
+        let _ = app.view();
+        // Opening the login page checks the address in the form at once.
+        let _ = app.update(Message::Go(Route::Discover));
+        let _ = app.update(Message::Go(Route::Login));
+        assert!(matches!(app.login_health, Load::Loading));
+    }
+
+    #[test]
+    fn offline_blocks_play_until_the_server_answers() {
+        let (mut app, calls) = test_app();
+        // A bad answer is a page error, not offline.
+        let _ = app.update(Message::FeedLoaded(Err("bad answer from the server: missing field".into())));
+        assert!(app.offline.is_none());
+        let _ = app.update(Message::FeedLoaded(Err("network: connection refused".into())));
+        assert!(app.offline.is_some());
+        let _ = app.view();
+        // Play and search are off; the pane does not open.
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        assert_eq!(calls.borrow().loads, 0);
+        let _ = app.update(Message::CommandPalette(true));
+        assert!(!app.palette.open);
+        // A failed check waits again; an answer ends offline mode.
+        let _ = app.update(Message::RetryNow);
+        assert!(app.offline.is_some_and(|o| o.checking));
+        let _ = app.update(Message::HealthChecked(Err("network: refused".into())));
+        assert!(app.offline.is_some_and(|o| !o.checking));
+        let _ = app.update(Message::HealthChecked(Ok(Health { ok: true, name: "tapedeck".into(), version: None })));
+        assert!(app.offline.is_none());
+        let _ = app.update(Message::PlayList(vec![song("v1", "c")], 0));
+        assert_eq!(calls.borrow().loads, 1);
+    }
+
+    #[test]
+    fn a_failed_song_marks_its_row_and_retries() {
+        let (mut app, calls) = test_app();
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::LibraryLoaded(Ok(vec![song("bad", "c"), song("ok", "c")])));
+        let _ = app.update(Message::PlayRow(0));
+        app.row_errors.insert("bad".into(), play_error("server said 502").to_owned());
+        assert_eq!(app.row_errors.get("bad").map(String::as_str), Some("YouTube refused the audio for this song"));
+        let _ = app.view();
+        let _ = app.error_toast("Could not play".into(), Message::RetryPlay);
+        assert!(app.toast_retry.is_some());
+        let _ = app.view();
+        let _ = app.update(Message::RetryPlay);
+        assert!(app.row_errors.is_empty() && app.toast.is_none());
+        assert_eq!(calls.borrow().loads, 2);
+    }
+
+    fn feed() -> Feed {
+        let shelf = |id: &str, title: &str, n: usize| tapedeck_core::Shelf {
+            id: id.into(),
+            title: title.into(),
+            subtitle: Some("Picked for you".into()),
+            items: (0..n).map(|i| song(&format!("{id}{i}"), "c")).collect(),
+        };
+        Feed { generated: 0.0, cold_start: false, shelves: vec![shelf("genius-mix", "Quick picks", 9), shelf("moment", "Late night", 8)] }
+    }
+
+    #[test]
+    fn narrow_layout_draws_and_its_sheet_acts() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Resized(Size::new(390.0, 844.0)));
+        assert!(app.narrow() && !app.column_shown());
+        let _ = app.update(Message::FeedLoaded(Ok(feed())));
+        let _ = app.view();
+        // The "more" sheet on a Quick picks row.
+        let _ = app.update(Message::PlayShelf(1, 0));
+        assert_eq!(app.playing_from.as_deref(), Some("Late night"));
+        let _ = app.update(Message::OpenMenu(Some(Menu::Shelf(0, 2))));
+        let _ = app.view();
+        let _ = app.update(Message::ShelfAction(0, 2, RowAct::PlayNext));
+        assert_eq!(app.queue.tracks().get(1).and_then(|t| t.video_id.as_deref()), Some("genius-mix2"));
+        // The player, the pane (full screen, no detail side) and a list page also draw at 390.
+        let _ = app.update(Message::Go(Route::NowPlaying));
+        let _ = app.view();
+        let _ = app.update(Message::NowPlayingTab(NpTab::UpNext));
+        let _ = app.view();
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::CommandPalette(true));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn scroll_bench_runs_on_a_500_row_library() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::Go(Route::Library));
+        let _ = app.update(Message::LibraryLoaded(Ok((0..500).map(|i| song(&format!("r{i}"), "c")).collect())));
+        let (_, span) = app.bench_target();
+        // 34 px list header + 500 rows of 48, less the 900 px viewport.
+        assert_eq!(span, th::LIST_HEAD + 500.0 * th::ROW - 900.0);
+        app.bench = Some(Bench { start: None, frames: Vec::new(), secs: 5.0, px_per_s: 1400.0, done: false });
+        let t0 = Instant::now();
+        let _ = app.update(Message::Frame(t0));
+        let _ = app.update(Message::Frame(t0 + Duration::from_millis(8)));
+        assert_eq!(app.bench.as_ref().map(|b| b.frames.len()), Some(2));
+    }
+
+    #[test]
+    fn tint_fetch_waits_for_a_cover_slot() {
+        let (mut app, _) = test_app();
+        app.covers.want((0..6).map(|i| (format!("busy{i}"), PX_SMALL)), true);
+        let _ = app.covers.next_fetches();
+        assert_eq!(app.covers.in_flight(), 6);
+        let _ = app.update(Message::PlayList(vec![song("v1", "tint-me")], 0));
+        // Six already run: the tint sample may not start a seventh request.
+        assert_eq!(app.covers.in_flight(), 6);
+        // The first slot that frees up goes to the tint (it colours the whole window).
+        let _ = app.update(Message::CoverLoaded(("busy0".into(), PX_SMALL), Err("gone".into())));
+        assert!(app.covers.is_in_flight(&("tint-me".into(), PX_TINT)));
+        assert_eq!(app.covers.in_flight(), 6);
+        // Its answer frees the slot again.
+        let _ = app.update(Message::TintLoaded("tint-me".into(), Ok(None)));
+        assert!(!app.covers.is_in_flight(&("tint-me".into(), PX_TINT)));
+    }
+
+    #[test]
+    fn quick_pick_columns_size_like_the_css_grid() {
+        // Short titles everywhere: three equal columns.
+        assert_eq!(fr_columns([200.0, 210.0, 190.0], 1020.0), [340.0, 340.0, 340.0]);
+        // A long title in the middle column: it keeps its width, the others share the rest.
+        assert_eq!(fr_columns([200.0, 430.0, 190.0], 1020.0), [295.0, 430.0, 295.0]);
+        // Two wide columns: the first gets what is left.
+        assert_eq!(fr_columns([200.0, 430.0, 380.0], 1020.0), [210.0, 430.0, 380.0]);
+    }
+
+    #[test]
+    fn shelf_heights_match_the_tokens() {
+        // Header-to-header pitch measured in design/final/discover.png: 223 px after quick picks, 277 after a cover shelf.
+        assert_eq!(shelf_height("genius-mix") + th::SECTION_GAP, 223.0);
+        assert!((shelf_height("moment") + th::SECTION_GAP - 277.0).abs() <= 1.0);
+    }
+}

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["core", "audio-native", "ui", "desktop", "spike"]
+# The spike (iced) is built only with -p, so a plain `cargo test` stays light.
+default-members = ["core", "audio-native", "ui"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Keep audio decoding fast in debug builds too, so dev playback never stutters.
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+[profile.dev.package.symphonia-format-isomp4]
+opt-level = 3
+[profile.dev.package.symphonia-core]
+opt-level = 3

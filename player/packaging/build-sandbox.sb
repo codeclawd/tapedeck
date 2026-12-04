@@ -1,0 +1,21 @@
+(version 1)
+; build-dmg.sh runs itself inside this profile (contract assertion 2). Every process of the build may read anything,
+; but may create or change files only under the build root and the shared cargo home. A write anywhere else on the
+; main disk (~, /private/tmp, /private/var/folders, ...) fails with "Operation not permitted" and stops the build.
+; Processes outside the build (other apps, macOS daemons) are not affected, so their writes never fail a build.
+(allow default)
+(deny file-write*)
+(allow file-write*
+  (subpath (param "ROOT"))
+  (subpath (param "CARGO_HOME"))
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/tty")
+  (literal "/dev/dtracehelper")
+  (regex #"^/dev/fd/[0-9]+$")
+  (regex #"^/dev/ttys[0-9]+$")
+  ; hdiutil create -srcfolder attaches a scratch image, formats it (newfs_apfs on /dev/rdiskN) and copies the app
+  ; into it at /Volumes/Tapedeck. Real disks' device nodes are root:operator 0640 and /Volumes is root:wheel 0755,
+  ; so these two rules let the build write only the scratch image it attached itself, never the main disk.
+  (regex #"^/dev/r?disk[0-9]+(s[0-9]+)*$")
+  (regex #"^/Volumes/Tapedeck( [0-9]+)?(/|$)"))

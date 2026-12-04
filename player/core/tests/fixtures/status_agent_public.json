@@ -1,0 +1,1 @@
+{"version": "0.2.0", "yt_dlp": "2026.11.23", "scope": "agent", "queue": 0, "navidrome": false, "youtube": {"youtube": false, "at": 1764660000.0, "detail": "HTTP Error 403: Forbidden"}, "feed_age": null, "account": "owner", "permissions": {"library": false, "feed": true, "likes": true, "download": true, "jobs": true, "undo": "off"}, "downloads": null}
