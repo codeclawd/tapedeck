@@ -18,9 +18,11 @@ use tapedeck_ui::{Session, SessionStore};
 
 pub const LABEL: &str = "com.tapedeck.app.server";
 pub const BUNDLE_ID: &str = "com.tapedeck.player";
-pub const PORT: u16 = 4540;
-/// The app always talks to the server over loopback; phones use the LAN address.
-pub const LOCAL_BASE: &str = "http://127.0.0.1:4540";
+/// The port setup tries first. When another program holds it (Tailscale `serve` on the same port, for example),
+/// setup takes the next free port up to `LAST_PORT` and saves it in Application Support, so the agent, the app and
+/// the address phones open all keep using it.
+pub const DEFAULT_PORT: u16 = 4540;
+pub const LAST_PORT: u16 = 4560;
 /// Child env names that make the CLI treat the caller as an agent (`cli.py` `scope()`).
 const AGENT_VARS: [&str; 3] = ["CLAUDECODE", "AI_AGENT", "TAPEDECK_SCOPE"];
 
@@ -99,6 +101,34 @@ pub fn paths(home: &Path) -> Paths {
     }
 }
 
+fn port_file(p: &Paths) -> PathBuf {
+    p.support.join("port")
+}
+
+/// The saved port, or `DEFAULT_PORT` before the first setup (or when the file holds anything else).
+pub fn port(p: &Paths) -> u16 {
+    fs::read_to_string(port_file(p))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|n| (DEFAULT_PORT..=LAST_PORT).contains(n))
+        .unwrap_or(DEFAULT_PORT)
+}
+
+pub fn save_port(p: &Paths, port: u16) -> std::io::Result<()> {
+    fs::create_dir_all(&p.support)?;
+    fs::write(port_file(p), format!("{port}\n"))
+}
+
+/// The first port from `DEFAULT_PORT` to `LAST_PORT` that `state` reports free.
+pub fn free_port(state: impl Fn(u16) -> PortState) -> Option<u16> {
+    (DEFAULT_PORT..=LAST_PORT).find(|&n| state(n) == PortState::Free)
+}
+
+/// The app always talks to the server over loopback; phones use the LAN address.
+pub fn local_base(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
 fn mode_file(p: &Paths) -> PathBuf {
     p.support.join("mode.json")
 }
@@ -131,6 +161,7 @@ pub fn agent_plist(p: &Paths) -> String {
     let rt = xml_escape(&p.runtime.to_string_lossy());
     let support = xml_escape(&p.support.to_string_lossy());
     let log = xml_escape(&p.log.to_string_lossy());
+    let port = port(p);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -143,7 +174,7 @@ pub fn agent_plist(p: &Paths) -> String {
     <string>{rt}/bin/python3</string>
     <string>-I</string>
     <string>-c</string>
-    <string>from tapedeck.cli import main; main(["serve", "--host", "0.0.0.0", "--port", "{PORT}"])</string>
+    <string>from tapedeck.cli import main; main(["serve", "--host", "0.0.0.0", "--port", "{port}"])</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -705,8 +736,8 @@ pub fn lan_ip() -> Option<Ipv4Addr> {
 }
 
 /// What a phone on the same Wi-Fi opens, e.g. `http://<lan ip>:4540`.
-pub fn lan_address() -> Option<String> {
-    lan_ip().map(|ip| format!("http://{ip}:{PORT}"))
+pub fn lan_address(port: u16) -> Option<String> {
+    lan_ip().map(|ip| format!("http://{ip}:{port}"))
 }
 
 /// Remote mode: the Keychain, as before. Local mode: the owner token from the env file, never copied
@@ -734,11 +765,12 @@ impl SessionStore for DesktopStore {
         if !self.local() {
             return self.inner.load();
         }
-        if self.signed_out.load(Ordering::Relaxed) || !(self.owner_ok)(PORT) {
+        let port = port(&self.paths);
+        if self.signed_out.load(Ordering::Relaxed) || !(self.owner_ok)(port) {
             return None;
         }
         let token = owner_token(&fs::read_to_string(&self.paths.env).ok()?)?;
-        Some(Session { base: LOCAL_BASE.to_owned(), token })
+        Some(Session { base: local_base(port), token })
     }
     fn save(&self, s: &Session) {
         if self.local() {
@@ -995,6 +1027,26 @@ mod tests {
     }
 
     #[test]
+    fn free_port_skips_ports_other_programs_hold() {
+        let busy = [DEFAULT_PORT, DEFAULT_PORT + 1];
+        let state = |n: u16| if busy.contains(&n) { PortState::Other } else { PortState::Free };
+        assert_eq!(free_port(state), Some(DEFAULT_PORT + 2));
+        assert_eq!(free_port(|_| PortState::Other), None);
+    }
+
+    #[test]
+    fn saved_port_drives_the_agent_and_falls_back_to_the_default() {
+        let p = paths(&tmp("port"));
+        assert_eq!(port(&p), DEFAULT_PORT);
+        save_port(&p, DEFAULT_PORT + 3).unwrap();
+        assert_eq!(port(&p), DEFAULT_PORT + 3);
+        assert!(agent_plist(&p).contains(&format!(r#""--port", "{}""#, DEFAULT_PORT + 3)));
+        assert_eq!(local_base(port(&p)), format!("http://127.0.0.1:{}", DEFAULT_PORT + 3));
+        fs::write(p.support.join("port"), "80\n").unwrap();
+        assert_eq!(port(&p), DEFAULT_PORT);
+    }
+
+    #[test]
     fn mode_round_trips() {
         let p = paths(&tmp("mode"));
         assert_eq!(read_mode(&p), None);
@@ -1061,7 +1113,7 @@ mod tests {
         fs::create_dir_all(p.env.parent().unwrap()).unwrap();
         fs::write(&p.env, "TAPEDECK_OWNER_TOKEN=owner-token-abcdefgh\n").unwrap();
         let got = s.load().unwrap();
-        assert_eq!((got.base.as_str(), got.token.as_str()), (LOCAL_BASE, "owner-token-abcdefgh"));
+        assert_eq!((got.base.as_str(), got.token.as_str()), (local_base(DEFAULT_PORT).as_str(), "owner-token-abcdefgh"));
         s.clear();
         assert_eq!(s.load(), None);
         // Port 4540 held by another account: no session, so the player never sends the token there.
