@@ -1,0 +1,14 @@
+//! The one shared UI: desktop (native audio) and web (`<audio>`) both run this.
+//! Platform crates only supply an [`AudioBackend`](tapedeck_core::AudioBackend)
+//! and a [`SessionStore`](app::SessionStore).
+
+pub mod app;
+pub mod covers;
+mod palette;
+pub mod theme;
+mod tint;
+mod view;
+mod when;
+mod widgets;
+
+pub use app::{App, Bench, Message, Route, Session, SessionStore};

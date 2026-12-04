@@ -1,0 +1,117 @@
+//! System (`system.png`): two columns of boxes. Server (address, version, the signed-in
+//! account with Sign out), Library (songs, Navidrome, rules), YouTube audio (reachable
+//! chip with Check now, yt-dlp, the download queue) and Genius (feed age with Refresh,
+//! listening events).
+
+use super::El;
+use super::parts::{page, page_head};
+use super::settings::{boxed, sect, set_row, two_columns};
+use crate::app::{App, Load, Message, Route};
+use crate::theme::{self as th, icon};
+use crate::widgets::{self as w, Pill, Tone};
+use iced::widget::{Space, row};
+use tapedeck_core::Status;
+
+/// A value on the right of a settings row (13.5, `text-2`).
+fn value<'a>(v: impl iced::widget::text::IntoFragment<'a>) -> El<'a> {
+    w::t(v, th::BODY_SM, th::TEXT_2).into()
+}
+
+/// "owner" → "Owner".
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str())
+}
+
+/// "1 running, 1 queued", from the loaded jobs (or the status queue count).
+pub(crate) fn queue_line(running: usize, queued: usize) -> String {
+    match (running, queued) {
+        (0, 0) => "Nothing waiting".to_owned(),
+        (r, 0) => format!("{r} running"),
+        (0, q) => format!("{q} queued"),
+        (r, q) => format!("{r} running, {q} queued"),
+    }
+}
+
+impl App {
+    pub(crate) fn system_view(&self) -> El<'_> {
+        let head = page_head("System", "Your tapedeck server", Space::new().into());
+        let s = match &self.status {
+            Load::Ready(s) => s,
+            Load::Failed(e) => return page(head, self.failure(e, Message::Go(Route::System))),
+            _ => return page(head, self.skeleton_rows(th::SKEL_ROWS)),
+        };
+        page(head, self.list_scroll(two_columns(self.system_left(s), self.system_right(s))))
+    }
+
+    fn system_left<'a>(&'a self, s: &'a Status) -> Vec<El<'a>> {
+        let (who, scope) = match &self.whoami {
+            Some(w) => (w.username.clone().unwrap_or_else(|| w.account.clone()), format!("{} scope", capitalize(&w.scope))),
+            None => ("…".to_owned(), String::new()),
+        };
+        let account = row![value(who), w::pill(None, "Sign out", &[], Pill::Ghost, true, Some(Message::SignOut))].spacing(th::S6).align_y(iced::Center);
+        let server = boxed(vec![
+            set_row(icon::LINK, "Address", None, w::t(self.login.0.as_str(), th::MONO_BODY, th::TEXT_2).into()),
+            set_row(icon::VINYL, "Version", Some("tapedeck".to_owned()), value(s.version.as_str())),
+            set_row(icon::USER_CIRCLE, "Signed in as", Some(scope), account.into()),
+        ]);
+        let navidrome = if s.navidrome { w::chip(Some(icon::CHECK), "Connected", Tone::Ok) } else { w::chip(Some(icon::WARNING), "Not connected", Tone::Bad) };
+        let count = |n: Option<u64>| n.map_or("—".to_owned(), |n| n.to_string());
+        let library = boxed(vec![
+            set_row(icon::MUSIC_NOTES, "Downloaded songs", None, value(count(s.downloads.map(u64::from)))),
+            set_row(icon::DISC, "Navidrome", Some("Rescans after each download and undo".to_owned()), navidrome),
+            set_row(icon::SHIELD_CHECK, "Private rules", None, value(count(s.private_rules.map(u64::from)))),
+        ]);
+        vec![sect("Server", None, server), sect("Library", None, library)]
+    }
+
+    fn system_right<'a>(&'a self, s: &'a Status) -> Vec<El<'a>> {
+        let now = crate::when::now_secs();
+        let (chip, line) = match &s.youtube {
+            Some(y) if y.youtube == Some(true) => (
+                w::chip(Some(icon::CHECK), "Reachable", Tone::Ok),
+                y.at.map(|at| format!("Checked {}", crate::when::ago(now - at))),
+            ),
+            Some(y) if y.youtube == Some(false) => {
+                (w::chip(Some(icon::WARNING), "Blocked", Tone::Bad), y.detail.clone().or_else(|| Some("YouTube refused the audio".to_owned())))
+            }
+            Some(y) => (w::chip(None, "Not checked", Tone::Plain), y.detail.clone()),
+            None => (w::chip(None, "Not checked", Tone::Plain), None),
+        };
+        let check = w::pill(None, if self.checking { "Checking…" } else { "Check now" }, &[], Pill::Secondary, true, (!self.checking).then_some(Message::CheckStream));
+        let (running, queued) = self.jobs.ready().map_or((0, s.queue as usize), |j| {
+            (j.iter().filter(|j| j.status == "running").count(), j.iter().filter(|j| j.status == "queued").count())
+        });
+        let youtube = boxed(vec![
+            set_row(icon::RADIO, "Reachable from this server", line, row![chip, check].spacing(th::S6).align_y(iced::Center).into()),
+            set_row(
+                icon::DOWNLOAD,
+                "yt-dlp",
+                Some("Keep it current with uv tool upgrade tapedeck".to_owned()),
+                value(s.yt_dlp.clone().unwrap_or_else(|| "—".to_owned())),
+            ),
+            set_row(icon::LIST_CHECKS, "Download queue", None, value(queue_line(running, queued))),
+        ]);
+        let age = s.feed_age.map_or("—".to_owned(), |a| format!("{} min old", (a.max(0) as f64 / 60.0).round() as i64));
+        let feed = row![value(age), w::pill(None, "Refresh", &[], Pill::Secondary, true, Some(Message::RefreshFeed))].spacing(th::S6).align_y(iced::Center);
+        let genius = boxed(vec![
+            set_row(icon::SPARKLE, "Home feed", Some("Rebuilds after 3 new plays, or every 30 min".to_owned()), feed.into()),
+            set_row(icon::CLOCK_BACK, "Listening events", None, value(s.events.map_or("—".to_owned(), |n| n.to_string()))),
+        ]);
+        vec![sect("YouTube audio", None, youtube), sect("Genius", None, genius)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_line_reads_like_the_design() {
+        assert_eq!(queue_line(1, 1), "1 running, 1 queued");
+        assert_eq!(queue_line(0, 0), "Nothing waiting");
+        assert_eq!(queue_line(0, 3), "3 queued");
+        assert_eq!(capitalize("owner"), "Owner");
+        assert_eq!(capitalize(""), "");
+    }
+}

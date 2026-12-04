@@ -1,0 +1,9 @@
+# x86_64 runtime only: replaces uv.lock's cryptography==50.0.2 entry (build-dmg.sh drops that entry for x86_64).
+# Why: cryptography publishes no Intel (x86_64 or universal2) macOS wheel after 48.0.1; 49.0.0 through 50.0.2 ship
+# arm64 macOS wheels only, and the build never compiles from source (--no-build). The owner chose this on 2026-12-03.
+# PyPI lists 6 advisories against 48.0.1 (GHSA-m2h6-j472-rp4c, GHSA-g6cj-pr64-35w5, GHSA-jwv3-5hgf-82ww,
+# PYSEC-2026-3552, PYSEC-2026-3553, PYSEC-2026-3554). Requirements: pyjwt[crypto] needs >=3.4.0, mcp names no
+# minimum, cffi>=2.0.0 is met by the lock's cffi. The arm64 runtime keeps the locked 50.0.2.
+# sha256 of cryptography-48.0.1-cp311-abi3-macosx_10_9_universal2.whl from PyPI's JSON API.
+cryptography==48.0.1 \
+    --hash=sha256:3e4a1a3232eef2e6c732827d5722db29a0cc8b27af2a4d865b094cf954be9ca1

@@ -1,0 +1,551 @@
+//! Screens, built from `design/final/` (`screens.md`, the PNGs and `src/app.css`).
+//! The shell is here: window tint, Now Playing column or capsule, the content
+//! panel with its top bar, toasts and the command pane on top.
+
+mod detail;
+mod discover;
+mod history;
+mod library;
+mod login;
+mod narrow;
+mod now_playing;
+mod palette;
+mod activity;
+mod parts;
+mod queue;
+mod search;
+mod settings;
+mod system;
+
+use crate::app::{App, Hover, Load, Message, Route};
+use crate::covers::{PX_LARGE, PX_SMALL};
+use crate::theme::{self as th, icon, motion};
+use crate::widgets::{self as w, Cap, Pill};
+use iced::widget::{Space, button, column, container, mouse_area, opaque, row, stack, text_input};
+use iced::{Background, Color, Element, Length, Padding};
+use std::time::Instant;
+use tapedeck_core::Track;
+
+pub(crate) type El<'a> = Element<'a, Message>;
+
+impl App {
+    pub fn view(&self) -> El<'_> {
+        let (a, b) = self.tint.now(self.now.max(Instant::now()));
+        let body: El<'_> = match self.route {
+            Route::Login => self.login_view(),
+            Route::NowPlaying if self.narrow() => self.now_playing_390(),
+            Route::NowPlaying => self.now_playing_view(),
+            _ if self.narrow() => self.shell_390(),
+            _ => self.shell(),
+        };
+        container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style { background: Some(th::window(a, b)), ..Default::default() })
+            .into()
+    }
+
+    /// A cover from the cache at request size `px`, drawn `size` pt.
+    pub(crate) fn cover_of(&self, t: &Track, px: u32, size: f32, r: f32) -> El<'_> {
+        self.cover_faded(t, px, size, r, 1.0)
+    }
+
+    pub(crate) fn cover_faded(&self, t: &Track, px: u32, size: f32, r: f32, opacity: f32) -> El<'_> {
+        let slot = t.cover.as_ref().map(|c| self.covers.get(&(c.clone(), px)));
+        w::cover(slot, size, r, opacity)
+    }
+
+    /// Opacity of the column / capsule track info while a new track fades in.
+    pub(crate) fn track_fade(&self) -> f32 {
+        motion::out(motion::progress(self.track_start + motion::TRACK_OUT, self.now, motion::TRACK_IN)).max(
+            // Before the first frame after a change `now` lags; never draw fully blank.
+            if self.now < self.track_start { 1.0 } else { 0.0 },
+        )
+    }
+
+    fn shell(&self) -> El<'_> {
+        let column_shown = self.column_shown();
+        let page = self.page();
+        let mut panel = stack![column![self.top_bar(), page].width(Length::Fill).height(Length::Fill)];
+        if !column_shown {
+            panel = panel.push(
+                container(self.capsule())
+                    .align_bottom(Length::Fill)
+                    .center_x(Length::Fill)
+                    .padding(Padding { bottom: th::CAPSULE_BOTTOM, ..Padding::ZERO }),
+            );
+        }
+        if let Some(toast) = self.toast_view() {
+            let lift = th::CAPSULE_BOTTOM + if column_shown { th::S8 } else { th::CAPSULE_H + th::S12 };
+            panel = panel.push(
+                container(toast).align_bottom(Length::Fill).center_x(Length::Fill).padding(Padding { bottom: lift, ..Padding::ZERO }),
+            );
+        }
+        let panel = container(panel)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .style(w::surface(th::PANEL, Some(th::LINE), th::R_PANEL));
+        let inset = th::WINDOW_INSET;
+        let shell: El<'_> = if column_shown {
+            row![self.now_column(), panel]
+                .padding(Padding { top: inset, right: inset, bottom: inset, left: 0.0 })
+                .height(Length::Fill)
+                .into()
+        } else {
+            container(panel).padding(inset).into()
+        };
+        let mut layers = stack![shell];
+        if let Some(m) = self.account_menu() {
+            layers = layers.push(m);
+        }
+        if let Some(p) = self.palette_overlay() {
+            layers = layers.push(p);
+        }
+        layers.into()
+    }
+
+    /// The panel's page for the route, with the offline banner (the wide shell and the 390 layout).
+    fn page(&self) -> El<'_> {
+        let page: El<'_> = match &self.route {
+            Route::Discover => self.discover_view(),
+            Route::Queue => self.queue_view(),
+            Route::Search => self.search_view(),
+            Route::Album(_) => self.album_view(),
+            Route::Playlist(_) => self.playlist_view(),
+            Route::Artist(_) => self.artist_view(),
+            Route::Library => self.library_view(),
+            Route::Likes => self.likes_view(),
+            Route::History => self.history_view(),
+            Route::Activity => self.activity_view(),
+            Route::Privacy => self.privacy_view(),
+            Route::System => self.system_view(),
+            Route::Login | Route::NowPlaying => Space::new().into(),
+        };
+        // Offline: the banner under the top bar, and the last page dimmed to 40% and inert.
+        match self.offline_banner() {
+            Some(banner) => {
+                let dim = container(Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(|_| container::Style { background: Some(th::fade(th::BASE, 1.0 - th::OFFLINE_DIM).into()), ..Default::default() });
+                column![
+                    container(banner).padding(Padding { top: 0.0, right: th::PANEL_INSET_R, bottom: th::S8, left: th::PANEL_INSET_L }),
+                    stack![page, opaque(dim)],
+                ]
+                .into()
+            }
+            None => page,
+        }
+    }
+
+    /// Account menu under the top-bar button: who is signed in, and Sign out.
+    fn account_menu(&self) -> Option<El<'_>> {
+        let (name, sub) = match self.account.as_ref()? {
+            Load::Ready(w) => (w.username.clone().unwrap_or_else(|| w.account.clone()), format!("Signed in, {} scope", w.scope)),
+            Load::Failed(e) => ("Account".to_owned(), e.clone()),
+            _ => ("Account".to_owned(), "Checking…".to_owned()),
+        };
+        let head = container(column![w::one(name, th::TITLE, th::TEXT), w::one(sub, th::SECONDARY, th::TEXT_3)].spacing(th::LINE_GAP))
+            .padding([th::S8, th::ROW_PAD_X]);
+        let divider = container(Space::new())
+            .width(Length::Fill)
+            .height(th::LINE_W)
+            .style(|_| container::Style { background: Some(th::LINE.into()), ..Default::default() });
+        let sign_out = button(
+            container(
+                row![w::ico(icon::SIGN_OUT, th::ICON_SM, th::TEXT_2), w::t("Sign out", th::BODY_SM, th::TEXT)]
+                    .spacing(th::PANE_ROW_GAP)
+                    .align_y(iced::Center),
+            )
+            .center_y(th::MENU_ROW),
+        )
+        .padding([0.0, th::ROW_PAD_X])
+        .width(Length::Fill)
+        .style(w::row_style(false, th::R_CMD_ROW))
+        .on_press(Message::SignOut);
+        let card = container(column![head, container(divider).padding([th::S4, 0.0]), sign_out])
+            .width(th::MENU_W)
+            .padding(th::S6)
+            .style(|_| container::Style {
+                background: Some(th::SOLID.into()),
+                border: th::border(th::LINE_2, th::R_BOX),
+                shadow: th::SHADOW_TOAST,
+                ..Default::default()
+            });
+        let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Message::AccountMenu(false));
+        let placed = container(opaque(card)).align_right(Length::Fill).padding(Padding {
+            top: th::WINDOW_INSET + th::TOP_BAR - th::S6,
+            right: th::WINDOW_INSET + th::S14,
+            ..Padding::ZERO
+        });
+        Some(stack![opaque(scrim), placed].into())
+    }
+
+    // ------------------------------------------------------------ Now Playing column
+
+    fn now_column(&self) -> El<'_> {
+        let cur = self.queue.current();
+        let fade = self.track_fade();
+        let playing = self.audio.is_playing();
+        let brand = row![
+            w::ico(icon::VINYL, th::ICON_LOGO, th::TEXT),
+            Space::new().width(th::BRAND_GAP),
+            w::t("tapedeck", th::BRAND, th::TEXT),
+            Space::new().width(Length::Fill),
+            w::icon_button(icon::SIDEBAR, th::ICON, th::TEXT_2, Some(Message::ToggleColumn)),
+        ]
+        .align_y(iced::Center)
+        .height(th::ICON_BUTTON);
+
+        let cover: El<'_> = match cur {
+            Some(t) => self.cover_faded(t, PX_LARGE, th::COLUMN_COVER, th::R_PANEL, fade),
+            None => w::cover(None, th::COLUMN_COVER, th::R_PANEL, 1.0),
+        };
+        let cover = w::shadowed(cover, th::R_PANEL, th::SHADOW_COVER);
+
+        let (title, sub) = match cur {
+            Some(t) => (t.title.clone(), sub_line(t)),
+            None => ("Nothing playing".to_owned(), "Pick a song in Discover or press ⌘K".to_owned()),
+        };
+        let heart: El<'_> = match cur {
+            Some(t) => self.heart_button(t, th::ICON),
+            None => Space::new().width(th::ICON_BUTTON).into(),
+        };
+        let meta = row![
+            column![
+                w::one(title, th::COLUMN_TITLE, th::fade(th::TEXT, fade)),
+                Space::new().height(th::LINE_GAP),
+                w::one(sub, th::BODY, th::fade(th::TEXT_2, fade)),
+            ]
+            .width(Length::Fill),
+            heart,
+        ]
+        .align_y(iced::Alignment::Start);
+
+        let dur = self.duration();
+        let times = row![
+            w::t(w::fmt_time(self.shown_position()), th::NUM, th::TEXT_2),
+            Space::new().width(Length::Fill),
+            w::t(if cur.is_some() { w::fmt_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
+        ];
+        let transport = row![
+            w::icon_button(icon::MIC, th::ICON, th::TEXT_2, Some(Message::Go(Route::NowPlaying))),
+            Space::new().width(Length::Fill),
+            w::icon_button(icon::SKIP_BACK, th::ICON_TRANSPORT, th::TEXT, Some(Message::Prev)),
+            Space::new().width(Length::Fill),
+            w::play_button(playing, th::PLAY_COLUMN, th::ICON_PLAY_COLUMN),
+            Space::new().width(Length::Fill),
+            w::icon_button(icon::SKIP_FORWARD, th::ICON_TRANSPORT, th::TEXT, Some(Message::Next)),
+            Space::new().width(Length::Fill),
+            self.volume_button(th::ICON),
+        ]
+        .align_y(iced::Center);
+
+        let top = column![
+            brand,
+            Space::new().height(th::S12),
+            cover,
+            Space::new().height(th::S18),
+            meta,
+            Space::new().height(th::S12),
+            w::seek(self.shown_position(), dur),
+            Space::new().height(th::S4),
+            times,
+            Space::new().height(th::S2),
+            transport,
+        ]
+        .padding(Padding { top: th::S14, right: th::COLUMN_INSET, bottom: 0.0, left: th::COLUMN_INSET });
+
+        let head = row![
+            w::t("Up next", th::LABEL, th::TEXT_2),
+            Space::new().width(Length::Fill),
+            button(w::hint("Queue", &[Cap::Cmd, Cap::K("U")])).padding(0).style(|_, _| button::Style::default()).on_press(Message::Go(Route::Queue)),
+        ]
+        .align_y(iced::Center)
+        .padding(Padding { top: 0.0, right: th::S12, bottom: th::S6, left: th::S12 });
+        let start = self.queue.current_index().map_or(0, |i| i + 1);
+        let rows = self.queue.tracks().iter().enumerate().skip(start).take(th::COLUMN_UPNEXT_ROWS).map(|(k, t)| self.column_row(k, t));
+        let up = column![head, column(rows)]
+            .padding(Padding { top: th::S14, right: th::S12, bottom: 0.0, left: th::S12 })
+            .height(Length::Fill);
+        container(column![top, container(up).clip(true).height(Length::Fill)])
+            .width(th::COLUMN_W)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn column_row<'a>(&'a self, k: usize, t: &'a Track) -> El<'a> {
+        let h = Hover::Column(k);
+        let r = row![
+            self.cover_of(t, PX_SMALL, th::COVER_ROW, th::R_COVER_MD),
+            column![w::one(&t.title, th::TITLE_SM, th::TEXT), w::one(t.artist_line(), th::SECONDARY_SM, th::TEXT_2)]
+                .width(Length::Fill),
+            w::t(t.duration.map(|d| w::fmt_time(d as f64)).unwrap_or_default(), th::NUM, th::TEXT_2),
+        ]
+        .spacing(th::S12)
+        .align_y(iced::Center);
+        let b = button(container(r).center_y(th::ROW))
+            .padding([0.0, th::S12])
+            .width(Length::Fill)
+            .style(w::row_style(false, th::R_ROW))
+            .on_press(Message::QueueJump(k));
+        mouse_area(b).on_enter(Message::Hover(h)).on_exit(Message::Unhover(h)).into()
+    }
+
+    pub(crate) fn heart_button(&self, t: &Track, size: f32) -> El<'_> {
+        let liked = self.is_liked(t);
+        let glyph = if liked { w::ico_fill(icon::HEART, size, th::ACCENT) } else { w::ico(icon::HEART, size, th::TEXT_2) };
+        w::icon_button_sized(glyph, th::ICON_BUTTON, Some(Message::Like(t.clone())))
+    }
+
+    /// Speaker button: click mutes and unmutes (⌘↑ / ⌘↓ step the volume).
+    pub(crate) fn volume_button(&self, size: f32) -> El<'_> {
+        let g = if self.volume <= 0.0 {
+            icon::SPEAKER_MUTE
+        } else if self.volume < th::VOLUME_LOW {
+            icon::SPEAKER_LOW
+        } else {
+            icon::SPEAKER
+        };
+        w::icon_button(g, size, th::TEXT_2, Some(Message::ToggleMute))
+    }
+
+    // ------------------------------------------------------------ top bar
+
+    fn top_bar(&self) -> El<'_> {
+        let busy = self.busy_jobs();
+        let nav = |label: &'static str, route: Option<Route>| -> El<'_> {
+            let on = route.as_ref() == Some(&self.route);
+            let mut pill = row![w::t(label, th::BUTTON, if on { th::INVERSE } else { th::TEXT_2 })].spacing(th::HINT_GAP).align_y(iced::Center);
+            // Activity counts the jobs still queued or running (`.tab .cnt`).
+            if route == Some(Route::Activity) && busy > 0 {
+                pill = pill.push(
+                    container(w::t(busy.to_string(), th::BADGE, th::ACCENT_INK))
+                        .center_y(th::BADGE_H)
+                        .center_x(Length::Shrink)
+                        .padding([0.0, th::BADGE_PAD])
+                        .style(|_| container::Style { background: Some(th::ACCENT.into()), border: th::radius(th::R_PILL), ..Default::default() }),
+                );
+            }
+            button(container(pill).center_y(th::NAV_PILL))
+                .padding([0.0, th::NAV_PILL_PAD])
+                .height(th::NAV_PILL)
+                .style(move |_, status| button::Style {
+                    background: if on {
+                        Some(th::TEXT.into())
+                    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                        Some(th::FILL_1.into())
+                    } else {
+                        None
+                    },
+                    text_color: th::TEXT_2,
+                    border: th::radius(th::R_PILL),
+                    ..Default::default()
+                })
+                .on_press_maybe(route.map(Message::Go))
+                .into()
+        };
+        let back_on = !self.history_is_empty();
+        let hist = row![
+            w::icon_button(icon::CARET_LEFT, th::ICON, th::fade(th::TEXT_2, if back_on { 1.0 } else { th::DISABLED }), back_on.then_some(Message::Back)),
+            w::icon_button(
+                icon::CARET_RIGHT,
+                th::ICON,
+                th::fade(th::TEXT_2, if self.forward_is_empty() { th::DISABLED } else { 1.0 }),
+                (!self.forward_is_empty()).then_some(Message::Forward)
+            ),
+        ];
+        let divider = container(Space::new())
+            .width(th::LINE_W)
+            .height(th::NAV_DIVIDER_H)
+            .style(|_| container::Style { background: Some(th::LINE_2.into()), ..Default::default() });
+        let search = button(
+            row![
+                w::ico(icon::SEARCH, th::ICON_SEARCH, th::TEXT_3),
+                w::t("Search or paste a link", th::BODY_SM, th::TEXT_3).width(Length::Fill),
+                w::keys(&[Cap::Cmd, Cap::K("K")]),
+            ]
+            .spacing(th::SEARCH_GAP)
+            .height(Length::Fill)
+            .align_y(iced::Center),
+        )
+        .padding(Padding { top: 0.0, right: th::SEARCH_PAD_R, bottom: 0.0, left: th::SEARCH_PAD_L })
+        .width(th::SEARCH_W)
+        .height(th::SEARCH_H)
+        .style(|_, status| button::Style {
+            background: Some(if matches!(status, button::Status::Hovered) { th::FILL_2 } else { th::FILL_1 }.into()),
+            border: th::border(th::LINE, th::R_PILL),
+            ..Default::default()
+        })
+        .on_press(Message::CommandPalette(true));
+        let who = button(container(w::ico(icon::USER, th::ICON_ACCOUNT, th::TEXT_2)).center(th::SEARCH_H - 2.0 * th::LINE_W))
+            .padding(0)
+            .width(th::SEARCH_H)
+            .height(th::SEARCH_H)
+            .style(|_, _| button::Style { background: Some(th::FILL_1.into()), border: th::border(th::LINE, th::R_PILL), ..Default::default() })
+            .on_press(Message::AccountMenu(self.account.is_none()));
+        row![
+            hist,
+            Space::new().width(th::S6),
+            nav("Discover", Some(Route::Discover)),
+            nav("Library", Some(Route::Library)),
+            nav("Likes", Some(Route::Likes)),
+            nav("History", Some(Route::History)),
+            container(divider).padding([0.0, th::S8]),
+            nav("Activity", Some(Route::Activity)),
+            nav("Privacy", Some(Route::Privacy)),
+            nav("System", Some(Route::System)),
+            Space::new().width(Length::Fill),
+            search,
+            Space::new().width(th::S8),
+            who,
+        ]
+        .spacing(th::S4)
+        .align_y(iced::Center)
+        .padding([0.0, th::S14])
+        .height(th::TOP_BAR)
+        .into()
+    }
+
+    // ------------------------------------------------------------ capsule
+
+    fn capsule(&self) -> El<'_> {
+        let cur = self.queue.current();
+        let fade = self.track_fade();
+        let dur = self.duration();
+        let panel_w = self.window.width - 2.0 * th::WINDOW_INSET;
+        let width = th::CAPSULE_W.min(panel_w - 2.0 * th::S24).max(th::CAPSULE_MIN_W);
+        let cover: El<'_> = match cur {
+            Some(t) => self.cover_faded(t, PX_SMALL, th::COVER_CAPSULE, th::R_CAPSULE_COVER, fade),
+            None => w::cover(None, th::COVER_CAPSULE, th::R_CAPSULE_COVER, 1.0),
+        };
+        let info = column![
+            w::one(cur.map_or("Nothing playing", |t| t.title.as_str()), th::TITLE, th::fade(th::TEXT, fade)),
+            w::one(cur.map(|t| t.artist_line()).unwrap_or_default(), th::SECONDARY, th::fade(th::TEXT_2, fade)),
+        ]
+        .width(th::CAPSULE_INFO_W);
+        let transport = row![
+            w::icon_button(icon::SKIP_BACK, th::ICON, th::TEXT, Some(Message::Prev)),
+            w::play_button(self.audio.is_playing(), th::PLAY_CAPSULE, th::ICON_PLAY_SMALL),
+            w::icon_button(icon::SKIP_FORWARD, th::ICON, th::TEXT, Some(Message::Next)),
+        ]
+        .spacing(th::S8)
+        .align_y(iced::Center);
+        let seek = row![
+            w::t(w::fmt_time(self.shown_position()), th::NUM, th::TEXT_3),
+            w::seek(self.shown_position(), dur),
+            w::t(if cur.is_some() { w::fmt_time(dur) } else { String::new() }, th::NUM, th::TEXT_3),
+        ]
+        .spacing(th::CAPSULE_GAP)
+        .align_y(iced::Center)
+        .width(Length::Fill);
+        let heart: El<'_> = match cur {
+            Some(t) => self.heart_button(t, th::ICON),
+            None => w::icon_button(icon::HEART, th::ICON, th::TEXT_2, None),
+        };
+        let end = row![
+            heart,
+            w::icon_button(icon::MIC, th::ICON, th::TEXT_2, Some(Message::Go(Route::NowPlaying))),
+            w::icon_button(icon::QUEUE, th::ICON, th::TEXT_2, Some(Message::Go(Route::Queue))),
+            self.volume_button(th::ICON),
+            w::icon_button(icon::SIDEBAR, th::ICON, th::TEXT_2, Some(Message::ToggleColumn)),
+        ]
+        .spacing(th::S2);
+        let body = container(
+            row![cover, info, transport, seek, end]
+                .spacing(th::S14)
+                .align_y(iced::Center)
+                .padding(Padding { top: 0.0, right: th::S12, bottom: 0.0, left: th::CAPSULE_PAD_L }),
+        )
+        .center_y(th::CAPSULE_H)
+        .width(width)
+        .style(w::surface(th::SOLID_2, Some(th::LINE_2), th::R_CAPSULE));
+        w::shadowed(body, th::R_CAPSULE, th::SHADOW_CAPSULE)
+    }
+
+    // ------------------------------------------------------------ toast
+
+    /// "Can't reach the server at <address>. Trying again in N s." with Retry now.
+    fn offline_banner(&self) -> Option<El<'_>> {
+        let o = self.offline?;
+        let host = self.login.0.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
+        let wait = o.next.saturating_duration_since(self.now.max(Instant::now())).as_secs_f32().ceil() as u64;
+        let line = if o.checking {
+            format!("Can't reach the server at {host}. Checking…")
+        } else {
+            format!("Can't reach the server at {host}. Trying again in {wait} s.")
+        };
+        Some(w::banner(line, Some(w::pill(None, "Retry now", &[], Pill::Secondary, true, (!o.checking).then_some(Message::RetryNow)))))
+    }
+
+    fn toast_view(&self) -> Option<El<'_>> {
+        let (_, text, start) = self.toast.as_ref()?;
+        let e = motion::out(motion::progress(*start, self.now.max(*start), motion::TOAST_IN));
+        let a = if self.now < *start { 1.0 } else { e };
+        let content: El<'_> = match &self.toast_retry {
+            // Error toast: warning glyph, the message, Retry and close.
+            Some(retry) => row![
+                w::ico(icon::WARNING, th::ICON, th::fade(th::DANGER, a)),
+                w::t(text.as_str(), th::BODY_SM, th::fade(th::TEXT, a)),
+                w::pill(None, "Retry", &[], Pill::Secondary, true, Some(retry.clone())),
+                w::icon_button(icon::CLOSE, th::ICON, th::TEXT_2, Some(Message::ToastClose)),
+            ]
+            .spacing(th::TOAST_GAP)
+            .align_y(iced::Center)
+            .into(),
+            None => w::t(text.as_str(), th::BODY_SM, th::fade(th::TEXT, a)).into(),
+        };
+        let pad_r = if self.toast_retry.is_some() { th::TOAST_PAD_R } else { th::TOAST_PAD_L };
+        let body = container(content)
+            .center_y(th::TOAST_H)
+            .padding(Padding { top: 0.0, right: pad_r, bottom: 0.0, left: th::TOAST_PAD_L })
+            .style(move |_| container::Style {
+                background: Some(Background::Color(th::fade(th::SOLID_2, a))),
+                border: th::border(th::fade(th::LINE_2, a), th::R_BOX),
+                shadow: iced::Shadow { color: th::fade(th::SHADOW_TOAST.color, a), ..th::SHADOW_TOAST },
+                ..Default::default()
+            });
+        // Rises 8 px as it fades in.
+        Some(container(body).padding(Padding { top: 0.0, bottom: (1.0 - a) * motion::TOAST_RISE, ..Padding::ZERO }).into())
+    }
+
+    pub(crate) fn history_is_empty(&self) -> bool {
+        self.nav_depth().0 == 0
+    }
+    pub(crate) fn forward_is_empty(&self) -> bool {
+        self.nav_depth().1 == 0
+    }
+}
+
+/// `artists · album` (album left out when unknown).
+pub(crate) fn sub_line(t: &Track) -> String {
+    match &t.album {
+        Some(a) if !a.is_empty() => format!("{} · {a}", t.artist_line()),
+        _ => t.artist_line(),
+    }
+}
+
+pub(crate) fn field_style(_: &iced::Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    text_input::Style {
+        background: Background::Color(th::FILL_1),
+        border: th::border(if focused { th::TEXT } else { th::LINE_2 }, th::R_FIELD),
+        icon: th::TEXT_3,
+        placeholder: th::TEXT_3,
+        value: th::TEXT,
+        selection: th::SELECTION,
+    }
+}
+
+/// A transparent text field (the command pane's query).
+pub(crate) fn bare_field(_: &iced::Theme, _: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: iced::Border::default(),
+        icon: th::TEXT_3,
+        placeholder: th::TEXT_3,
+        value: th::TEXT,
+        selection: th::SELECTION,
+    }
+}

@@ -1,0 +1,526 @@
+//! tapedeck desktop player: the shared UI with native audio and the session in the Keychain.
+//!
+//! Dev capture (for checking screens against `design/final/*.png`), all optional:
+//!   TAPEDECK_URL=http://host:4540   server address (default http://localhost:4540)
+//!   TAPEDECK_TOKEN=…                use this token in memory; nothing is saved
+//!   TAPEDECK_ROUTE=discover|search:<q>|library|likes|history|activity|privacy|system|queue|now|cmdk[:<q>]|album:<id>|artist:<id>|playlist:<id>|login
+//!   TAPEDECK_PLAY=<video_id>        start playing this song first
+//!   TAPEDECK_PLAY_SHELF=<id>:<n>    when the feed lands, play item n of feed shelf <id> (queues the rest)
+//!   TAPEDECK_SEEK=<seconds>         once audio plays, seek here
+//!   TAPEDECK_QUEUE_SHELF=<id>:<n>   once audio plays, add the first n songs of feed shelf <id> to the queue
+//!   TAPEDECK_VOLUME=<0..1>          playback volume (default 0.1 whenever the harness starts playback)
+//!   TAPEDECK_FOCUS=<shelf>,<item>   put the Discover focus outline on this cover
+//!   TAPEDECK_DRAG=<n>,<dy>          after the queue is staged, lift the n-th Next up row and hold it dy px away
+//!   TAPEDECK_SHOT=<file.png>        capture the window (1x, plus <file>@2x.png at Retina scale), then quit
+//!   TAPEDECK_SHOT_AFTER=<seconds>   wait this long before the capture (default 4)
+//!   TAPEDECK_SCROLL_BENCH=1         auto-scroll the page for 5 s and print frame times, then quit (Discover, or a
+//!                                   list page with TAPEDECK_ROUTE, e.g. library: up to 500 rows)
+//!   TAPEDECK_BENCH_AFTER=<seconds>  wait before the bench starts (default 4)
+//!   TAPEDECK_HIDE_COLUMN=1         start with the Now Playing column hidden (as ⌘\ does), so the capsule shows
+//!   TAPEDECK_PERF=1                 print the time from opening the command pane to its first presented frame, by stage,
+//!                                   and how long each track change holds the UI thread
+//!   TAPEDECK_PANE_AFTER=<seconds>   open the command pane this long after start (what ⌘K does)
+//!   TAPEDECK_NEXT_AT=<s>,<s>,…      skip to the next track at these times after start (what ⌘→ does)
+//!   TAPEDECK_SIZE=<w>x<h>           window size (default 1440x900)
+//!   TAPEDECK_QUIET=1                run quietly even without the variables above
+//!
+//! Any of TAPEDECK_SHOT, TAPEDECK_SCROLL_BENCH, TAPEDECK_PERF, TAPEDECK_PANE_AFTER or
+//! TAPEDECK_QUIET runs the app quietly: it re-runs itself from a background-only bundle
+//! (`<temp>/tapedeck-quiet.app`, a symlink to this binary) so it never becomes the active
+//! app, then turns into an accessory app (no Dock icon or menu bar) with its window kept
+//! below other windows; if anything activated it anyway, focus goes back to the app that had it.
+use iced::{Element, Subscription, Task, window};
+use std::time::Duration;
+use tapedeck_audio_native::NativePlayer;
+use tapedeck_core::AudioBackend;
+use tapedeck_ui::{App, Bench, Message, Route, Session, SessionStore, theme};
+
+/// Server address + token as one Keychain item (service "tapedeck", account "session").
+struct Keychain;
+
+impl Keychain {
+    fn entry() -> Option<keyring::Entry> {
+        keyring::Entry::new("tapedeck", "session").ok()
+    }
+}
+
+impl SessionStore for Keychain {
+    fn load(&self) -> Option<Session> {
+        let raw = Self::entry()?.get_password().ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        Some(Session { base: v["base"].as_str()?.to_owned(), token: v["token"].as_str()?.to_owned() })
+    }
+    fn save(&self, s: &Session) {
+        if let Some(e) = Self::entry() {
+            let _ = e.set_password(&serde_json::json!({ "base": s.base, "token": s.token }).to_string());
+        }
+    }
+    fn clear(&self) {
+        if let Some(e) = Self::entry() {
+            let _ = e.delete_credential();
+        }
+    }
+    fn volume(&self) -> Option<f32> {
+        std::fs::read_to_string(volume_file()?).ok()?.trim().parse().ok()
+    }
+    fn save_volume(&self, v: f32) {
+        // Dev-harness runs set their own quiet volume; it never becomes the saved one.
+        if quiet_mode() {
+            return;
+        }
+        if let Some(f) = volume_file() {
+            if let Some(dir) = f.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(f, format!("{v}"));
+        }
+    }
+}
+
+/// `~/Library/Application Support/tapedeck/volume`: the last volume, one number.
+fn volume_file() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::Path::new(&home).join("Library/Application Support/tapedeck/volume"))
+}
+
+/// Dev only: a session from the environment that never touches the Keychain.
+struct EnvSession(Session);
+
+impl SessionStore for EnvSession {
+    fn load(&self) -> Option<Session> {
+        Some(self.0.clone())
+    }
+    fn save(&self, _: &Session) {}
+    fn clear(&self) {}
+}
+
+/// Used only when no audio device opens, so the app still runs and says why.
+struct NoAudio(String);
+
+impl AudioBackend for NoAudio {
+    fn load(&mut self, _: &str) {}
+    fn play(&mut self) {}
+    fn pause(&mut self) {}
+    fn seek(&mut self, _: f64) {}
+    fn set_volume(&mut self, _: f32) {}
+    fn position(&self) -> f64 {
+        0.0
+    }
+    fn duration(&self) -> Option<f64> {
+        None
+    }
+    fn is_playing(&self) -> bool {
+        false
+    }
+    fn is_finished(&self) -> bool {
+        false
+    }
+    fn error(&self) -> Option<String> {
+        Some(self.0.clone())
+    }
+}
+
+mod local;
+mod menu;
+mod setup;
+
+struct Desktop {
+    app: App,
+    setup: setup::Setup,
+    shot: Option<String>,
+    play_shelf: Option<(String, usize)>,
+    queue_shelf: Option<(String, usize)>,
+    seek: Option<f64>,
+    drag: Option<(usize, f32)>,
+    /// Quiet mode: the app that was frontmost when this one started.
+    was_front: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+enum Msg {
+    App(Message),
+    /// Quiet mode: step back behind the app the owner was using.
+    StepBack,
+    Setup(setup::Msg),
+    Capture,
+    Captured(window::Screenshot),
+    StartBench,
+}
+
+fn after(secs: f64, m: Msg) -> Task<Msg> {
+    Task::perform(
+        async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel::<()>();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs_f64(secs));
+                let _ = tx.send(());
+            });
+            let _ = rx.await;
+        },
+        move |_| m.clone(),
+    )
+}
+
+fn route_from_env(v: &str) -> Option<Route> {
+    let (kind, arg) = v.split_once(':').map_or((v, ""), |(k, a)| (k, a));
+    Some(match kind {
+        "discover" => Route::Discover,
+        "search" => Route::Search,
+        "library" => Route::Library,
+        "likes" => Route::Likes,
+        "history" => Route::History,
+        "activity" => Route::Activity,
+        "privacy" => Route::Privacy,
+        "system" => Route::System,
+        "queue" => Route::Queue,
+        "now" => Route::NowPlaying,
+        "login" => Route::Login,
+        "album" => Route::Album(arg.into()),
+        "artist" => Route::Artist(arg.into()),
+        "playlist" => Route::Playlist(arg.into()),
+        _ => return None,
+    })
+}
+
+fn boot() -> (Desktop, Task<Msg>) {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let base = env("TAPEDECK_URL").unwrap_or_else(|| "http://localhost:4540".into());
+    let audio: Box<dyn AudioBackend> = match NativePlayer::new() {
+        Ok(p) => Box::new(p),
+        Err(e) => Box::new(NoAudio(format!("no audio output: {e}"))),
+    };
+    let store: Box<dyn SessionStore> = match env("TAPEDECK_TOKEN") {
+        Some(token) => Box::new(EnvSession(Session { base: base.clone(), token })),
+        None => Box::new(local::DesktopStore::new(Box::new(Keychain))),
+    };
+    let (mut app, first) = App::new(&base, store, audio);
+    let mut tasks = vec![first.map(Msg::App)];
+    app.perf = env("TAPEDECK_PERF").is_some();
+    let route = env("TAPEDECK_ROUTE");
+    match route.as_deref().map(|r| r.split_once(':').map_or((r, ""), |(k, a)| (k, a))) {
+        Some(("cmdk", q)) => {
+            tasks.push(app.update(Message::CommandPalette(true)).map(Msg::App));
+            if !q.is_empty() {
+                tasks.push(app.update(Message::SearchInput(q.to_owned())).map(Msg::App));
+            }
+        }
+        // The Search page for a query (search-results.png).
+        Some(("search", q)) if !q.is_empty() => {
+            tasks.push(app.update(Message::SearchInput(q.to_owned())).map(Msg::App));
+            tasks.push(app.update(Message::Go(Route::Search)).map(Msg::App));
+        }
+        _ => {
+            if let Some(r) = route.as_deref().and_then(route_from_env) {
+                tasks.push(app.update(Message::Go(r)).map(Msg::App));
+            }
+        }
+    }
+    let shelf_arg = |k: &str| {
+        env(k).and_then(|v| {
+            let (id, n) = v.rsplit_once(':')?;
+            Some((id.to_owned(), n.parse::<usize>().ok()?))
+        })
+    };
+    let play_shelf = shelf_arg("TAPEDECK_PLAY_SHELF");
+    let queue_shelf = shelf_arg("TAPEDECK_QUEUE_SHELF");
+    let plays = play_shelf.is_some() || env("TAPEDECK_PLAY").is_some();
+    // It may be the middle of the night: the harness never plays loud.
+    if let Some(v) = env("TAPEDECK_VOLUME").and_then(|v| v.parse::<f32>().ok()).or(plays.then_some(0.1)) {
+        tasks.push(app.update(Message::Volume(v.min(0.15))).map(Msg::App));
+    }
+    if let Some((si, ii)) = env("TAPEDECK_FOCUS").and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    }) {
+        tasks.push(app.update(Message::Focus(Some((si, ii)))).map(Msg::App));
+    }
+    if env("TAPEDECK_HIDE_COLUMN").is_some() {
+        tasks.push(app.update(Message::ToggleColumn).map(Msg::App));
+    }
+    if let Some(secs) = env("TAPEDECK_PANE_AFTER").and_then(|s| s.parse::<f64>().ok()) {
+        tasks.push(after(secs, Msg::App(Message::CommandPalette(true))));
+    }
+    for secs in env("TAPEDECK_NEXT_AT").iter().flat_map(|v| v.split(',')).filter_map(|v| v.trim().parse::<f64>().ok()) {
+        tasks.push(after(secs, Msg::App(Message::Next)));
+    }
+    if env("TAPEDECK_SCROLL_BENCH").is_some() {
+        let secs: f64 = env("TAPEDECK_BENCH_AFTER").and_then(|s| s.parse().ok()).unwrap_or(4.0);
+        tasks.push(after(secs, Msg::StartBench));
+    }
+    if let Some(id) = env("TAPEDECK_PLAY") {
+        let c = app.client().clone();
+        tasks.push(Task::perform(async move { c.track(&id).await.ok() }, |t| match t {
+            Some(t) => Msg::App(Message::PlayList(vec![t], 0)),
+            None => Msg::App(Message::Ignore),
+        }));
+    }
+    if quiet_mode() {
+        // Become an accessory app (the window can show, no Dock icon) once launching has
+        // finished; repeat in case anything activated the app meanwhile (harmless if not).
+        for secs in [0.05, 0.4, 1.0] {
+            tasks.push(after(secs, Msg::StepBack));
+        }
+    }
+    let shot = env("TAPEDECK_SHOT");
+    if shot.is_some() {
+        let secs: f64 = env("TAPEDECK_SHOT_AFTER").and_then(|s| s.parse().ok()).unwrap_or(4.0);
+        tasks.push(after(secs, Msg::Capture));
+    }
+    let seek = env("TAPEDECK_SEEK").and_then(|s| s.parse().ok());
+    let drag = env("TAPEDECK_DRAG").and_then(|v| {
+        let (n, dy) = v.split_once(',')?;
+        Some((n.trim().parse().ok()?, dy.trim().parse().ok()?))
+    });
+    let was_front = if quiet_mode() { WAS_FRONT.get().copied().flatten() } else { None };
+    let (setup, setup_task) = setup::Setup::boot(env("TAPEDECK_TOKEN").is_some(), app.client().token().is_some());
+    tasks.push(setup_task.map(Msg::Setup));
+    (Desktop { app, setup, shot, play_shelf, queue_shelf, seek, drag, was_front }, Task::batch(tasks))
+}
+
+fn update(d: &mut Desktop, m: Msg) -> Task<Msg> {
+    match m {
+        Msg::Setup(m) => d.setup.update(m, &mut d.app).map(Msg::Setup),
+        Msg::App(m) => {
+            let feed_landed = matches!(m, Message::FeedLoaded(Ok(_)));
+            let ticked = matches!(m, Message::Tick(_));
+            let mut t = d.app.update(m).map(Msg::App);
+            if feed_landed && let Some((id, n)) = d.play_shelf.take() {
+                match d.app.feed().and_then(|f| f.shelves.iter().position(|s| s.id == id)) {
+                    Some(si) => t = Task::batch([t, d.app.update(Message::PlayShelf(si, n)).map(Msg::App)]),
+                    None => eprintln!("harness: no feed shelf with id {id}"),
+                }
+            }
+            if ticked && d.app.position() > 0.2 && let Some(s) = d.seek.take() {
+                t = Task::batch([t, d.app.update(Message::Seek(s)).map(Msg::App)]);
+            }
+            if ticked && d.app.position() > 0.2 && d.app.feed().is_some() && let Some((id, n)) = d.queue_shelf.take() {
+                let songs: Vec<_> = d
+                    .app
+                    .feed()
+                    .and_then(|f| f.shelves.iter().find(|s| s.id == id))
+                    .map(|s| s.items.iter().filter(|t| t.video_id.is_some()).take(n).cloned().collect())
+                    .unwrap_or_default();
+                // "Play next" in reverse keeps shelf order and lands before Autoplay's picks.
+                let adds = songs.into_iter().rev().map(|s| d.app.update(Message::Enqueue(s, true)).map(Msg::App));
+                t = Task::batch(std::iter::once(t).chain(adds));
+                if let Some((n, dy)) = d.drag.take()
+                    && let Some(cur) = d.app.current_index()
+                {
+                    let _ = d.app.update(Message::DragStart(cur + n, 26.0));
+                    let _ = d.app.update(Message::DragBy(dy));
+                }
+            }
+            t
+        }
+        Msg::StepBack => {
+            quiet::step_back(d.was_front);
+            Task::none()
+        }
+        Msg::StartBench => {
+            d.app.bench = Some(Bench { start: None, frames: Vec::with_capacity(2000), secs: 5.0, px_per_s: 1400.0, done: false });
+            Task::none()
+        }
+        Msg::Capture => window::latest().and_then(window::screenshot).map(Msg::Captured),
+        Msg::Captured(s) => {
+            if let Some(path) = &d.shot {
+                save_shot(path, &s);
+            }
+            iced::exit()
+        }
+    }
+}
+
+/// Save the capture at 1x (the design size) and, on a Retina screen, the full 2x too.
+fn save_shot(path: &str, s: &window::Screenshot) {
+    let (w, h) = (s.size.width, s.size.height);
+    let Some(img) = image::RgbaImage::from_raw(w, h, s.rgba.to_vec()) else {
+        eprintln!("capture failed: bad buffer");
+        return;
+    };
+    let scale = s.scale_factor as f32;
+    let one_x = if scale > 1.01 {
+        let hi = path.strip_suffix(".png").map_or_else(|| format!("{path}@2x.png"), |p| format!("{p}@2x.png"));
+        match img.save(&hi) {
+            Ok(()) => println!("captured {w}x{h} to {hi}"),
+            Err(e) => eprintln!("capture failed: {e}"),
+        }
+        let (lw, lh) = ((w as f32 / scale).round() as u32, (h as f32 / scale).round() as u32);
+        image::imageops::resize(&img, lw, lh, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    match one_x.save(path) {
+        Ok(()) => println!("captured {}x{} to {path}", one_x.width(), one_x.height()),
+        Err(e) => eprintln!("capture failed: {e}"),
+    }
+}
+
+/// 1440 x 900 by default; `TAPEDECK_SIZE=<w>x<h>` for other captures (the 390 layout).
+fn window_size() -> (f32, f32) {
+    std::env::var("TAPEDECK_SIZE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        })
+        .unwrap_or((1440.0, 900.0))
+}
+
+fn view(d: &Desktop) -> Element<'_, Msg> {
+    setup::frame(&d.setup, d.app.view().map(Msg::App), Msg::Setup)
+}
+
+fn subscription(d: &Desktop) -> Subscription<Msg> {
+    Subscription::batch([d.app.subscription().map(Msg::App), d.setup.subscription().map(Msg::Setup)])
+}
+
+/// The dev harness is driving this run (captures, benches, timings), or the caller asked for quiet.
+fn quiet_mode() -> bool {
+    quiet_from(|k| std::env::var(k).ok())
+}
+
+fn quiet_from(env: impl Fn(&str) -> Option<String>) -> bool {
+    ["TAPEDECK_SHOT", "TAPEDECK_SCROLL_BENCH", "TAPEDECK_PERF", "TAPEDECK_PANE_AFTER", "TAPEDECK_QUIET"]
+        .iter()
+        .any(|k| env(k).is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Frontmost app before launch (read before winit activates this one).
+static WAS_FRONT: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+mod quiet {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
+    use objc2_foundation::MainThreadMarker;
+    use std::os::unix::process::CommandExt;
+
+    pub fn frontmost() -> Option<i32> {
+        // SAFETY: plain AppKit getters with no arguments.
+        unsafe { NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier()) }
+    }
+
+    /// winit makes an unbundled binary a regular app and activates it when launching
+    /// finishes, which takes focus from the owner. It leaves the policy alone for a bundled
+    /// app, so a quiet run re-runs itself (same PID, same arguments and environment) from a
+    /// minimal background-only bundle: winit's activation then does nothing, and
+    /// `step_back` makes it an accessory so the window can show.
+    pub fn rerun_in_bundle() {
+        // SAFETY: a LaunchServices getter with no arguments.
+        let bundled = unsafe { NSRunningApplication::currentApplication().bundleIdentifier() }.is_some();
+        if bundled || std::env::var_os(RERUN).is_some() {
+            return;
+        }
+        match bundle_exe() {
+            Ok(exe) => {
+                let e = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env(RERUN, "1").exec();
+                eprintln!("quiet mode: could not re-run from the bundle ({e}); continuing unbundled");
+            }
+            Err(e) => eprintln!("quiet mode: could not make the bundle ({e}); continuing unbundled"),
+        }
+    }
+
+    const RERUN: &str = "TAPEDECK_QUIET_BUNDLE";
+    const PLIST: &str = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<plist version="1.0"><dict>"#,
+        r#"<key>CFBundleIdentifier</key><string>app.tapedeck.player.quiet</string>"#,
+        r#"<key>CFBundleExecutable</key><string>tapedeck-player</string>"#,
+        r#"<key>LSBackgroundOnly</key><true/>"#,
+        r#"</dict></plist>"#,
+    );
+
+    /// `<temp>/tapedeck-quiet.app/Contents/MacOS/tapedeck-player`, a symlink to this binary.
+    fn bundle_exe() -> std::io::Result<std::path::PathBuf> {
+        let exe = std::env::current_exe()?;
+        let contents = std::env::temp_dir().join("tapedeck-quiet.app").join("Contents");
+        let dir = contents.join("MacOS");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(contents.join("Info.plist"), PLIST)?;
+        let link = dir.join("tapedeck-player");
+        if std::fs::read_link(&link).ok().as_deref() != Some(exe.as_path()) {
+            // Point the link at this build: make it beside the old one, then rename over it.
+            let tmp = dir.join(format!(".tapedeck-player.{}", std::process::id()));
+            std::os::unix::fs::symlink(&exe, &tmp)?;
+            std::fs::rename(&tmp, &link)?;
+        }
+        Ok(link)
+    }
+
+    /// Accessory policy (no Dock icon, no menu bar), then give focus back if it was taken.
+    pub fn step_back(was_front: Option<i32>) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        // SAFETY: AppKit calls on the main thread (checked above) with no pointer arguments.
+        unsafe {
+            if !app.isActive() {
+                return;
+            }
+            let me = std::process::id() as i32;
+            match was_front.filter(|&p| p != me).and_then(|p| NSRunningApplication::runningApplicationWithProcessIdentifier(p)) {
+                Some(prev) => {
+                    prev.activateWithOptions(NSApplicationActivationOptions::empty());
+                }
+                None => app.deactivate(),
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod quiet {
+    pub fn frontmost() -> Option<i32> {
+        None
+    }
+    pub fn rerun_in_bundle() {}
+    pub fn step_back(_: Option<i32>) {}
+}
+
+fn main() -> iced::Result {
+    let quiet = quiet_mode();
+    if quiet {
+        quiet::rerun_in_bundle();
+    }
+    let _ = WAS_FRONT.set(if quiet { quiet::frontmost() } else { None });
+    let mut a = iced::application(boot, update, view)
+        .title(|d: &Desktop| d.app.title())
+        .subscription(subscription)
+        .theme(|_: &Desktop| iced::Theme::Dark)
+        .default_font(theme::SANS)
+        .window_size(window_size());
+    if quiet {
+        a = a.level(window::Level::AlwaysOnBottom);
+    }
+    for f in theme::FONTS {
+        a = a.font(f);
+    }
+    a.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_routes_cover_every_page() {
+        for (v, want) in [
+            ("history", Route::History),
+            ("activity", Route::Activity),
+            ("privacy", Route::Privacy),
+            ("system", Route::System),
+            ("album:MPREb_x", Route::Album("MPREb_x".into())),
+        ] {
+            assert_eq!(route_from_env(v), Some(want), "{v}");
+        }
+    }
+
+    /// Harness runs (captures, benches, timings, quiet) never save the volume they set.
+    #[test]
+    fn harness_runs_count_as_quiet() {
+        let only = |key: &'static str, val: &'static str| move |k: &str| (k == key).then(|| val.to_owned());
+        assert!(quiet_from(only("TAPEDECK_SHOT", "/x.png")));
+        assert!(quiet_from(only("TAPEDECK_QUIET", "1")));
+        assert!(!quiet_from(only("TAPEDECK_QUIET", "0")));
+        assert!(!quiet_from(|_: &str| None));
+    }
+}

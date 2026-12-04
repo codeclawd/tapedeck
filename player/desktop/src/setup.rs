@@ -1,0 +1,810 @@
+//! First run ("Use this Mac" or "Connect to a server"), local server start-up and upgrade, and the
+//! failure screens F2–F9 from the one-click DMG plan. The player (UI crate) is unchanged: when setup is
+//! done this sends it `Message::LoginDone` with the local owner token.
+use crate::local::{self, LocalError, Mode, Paths, PortState};
+use crate::menu;
+use iced::widget::{Space, button, column, container, row, stack, text};
+use iced::{Background, Color, Element, Length, Padding, Subscription, Task};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tapedeck_ui::theme::{self as th, Type};
+use tapedeck_ui::{App, Message as AppMsg, Route, Session};
+
+const TITLE: &str = "Welcome to Tapedeck";
+const LOCAL: &str = "Use this Mac";
+const LOCAL_SUB: &str = "Tapedeck runs here. Music you keep is saved in Music › Tapedeck.";
+const CHANGE_FOLDER: &str = "Change Folder…";
+const REMOTE: &str = "Connect to a server";
+const REMOTE_SUB: &str = "Use a Tapedeck server you already run on another computer.";
+const CONTINUE: &str = "Continue";
+const STEP_UNPACK: &str = "Unpacking Tapedeck…";
+const STEP_START: &str = "Starting the server…";
+const STEP_SIGN_IN: &str = "Signing you in…";
+const USING_FOLDER: &str = "Using your music folder:";
+const OFFLINE: &str = "You're offline. Tapedeck needs the internet to search and play. It will reconnect by itself.";
+const PORT_BUSY: &str =
+    "Another app is using port 4540, so Tapedeck can't start its server. Quit that app, then click Try Again.";
+const STOPPED: &str = "Tapedeck's server stopped and didn't restart.";
+const SWITCHED_OFF: &str = "Tapedeck's background server is turned off in System Settings → General → Login Items. Turn Tapedeck on there, then click Try Again.";
+const UPGRADE_FAILED: &str =
+    "The update couldn't start Tapedeck's server. Tapedeck is still running the previous version.";
+const PROTECTED: &str =
+    "Tapedeck can't save music there while it runs in the background. Pick a folder in Music or your home folder.";
+const LOG_LINE: &str = "Log: ~/Library/Logs/Tapedeck/server.log";
+const TRY_AGAIN: &str = "Try Again";
+const RESTART_SERVER: &str = "Restart Server";
+const SHOW_LOG: &str = "Show Log";
+const READY: &str = "Tapedeck is ready.";
+const PHONES: &str = "Phones on this Wi-Fi can open";
+const NO_LAN: &str = "Join a Wi-Fi network to use Tapedeck from your phone too.";
+
+/// F6: the server counts as down after 3 failed polls (5 s apart) and 20 s since the first failure.
+const DOWN_POLLS: u32 = 3;
+const DOWN_GRACE: Duration = Duration::from_secs(20);
+const HEALTH_BUDGET: u64 = 45;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Unpacking,
+    Starting,
+    SigningIn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    PortBusy,
+    SwitchedOff,
+    Stopped,
+    UpgradeFailed,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Prepared {
+    /// A hand-made tapedeck server already answers on 4540 with our env token (F4): no agent of ours.
+    reused: bool,
+    /// The build `current` pointed at before this run switched it (only set when the switch happened).
+    previous: Option<String>,
+    /// The new runtime failed its import check; the previous one is still in place (F8).
+    upgrade_failed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    App(AppMsg),
+    ChooseLocal(bool),
+    ChangeFolder,
+    Continue,
+    Prepared(Result<Prepared, Fault>),
+    Started(Result<Prepared, Fault>),
+    TryAgain,
+    RestartServer,
+    Restarted(Result<(), Fault>),
+    ShowLog,
+    DismissFault,
+    DismissReady,
+    Poll,
+    Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String> },
+    MenuTick,
+    Removed(Result<(), String>),
+}
+
+#[derive(Debug, Clone)]
+struct Choice {
+    local: bool,
+    folder: PathBuf,
+    /// F10: a CLI user's env file already names a library; the folder step is skipped.
+    existing: Option<PathBuf>,
+    folder_error: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Stage {
+    Off,
+    Choose(Choice),
+    Working(Step),
+}
+
+pub struct Setup {
+    p: Paths,
+    home: PathBuf,
+    dev: bool,
+    stage: Stage,
+    mode: Option<Mode>,
+    library: Option<PathBuf>,
+    fault: Option<Fault>,
+    first_run: bool,
+    ready: bool,
+    continued: Option<Instant>,
+    offline: bool,
+    polling: bool,
+    fails: u32,
+    down_since: Option<Instant>,
+    lan: Option<String>,
+    menu: Option<menu::Bar>,
+    menu_tried: bool,
+    /// The Intel Mac security note, when this Mac runs (or is about to unpack) the x86_64 runtime.
+    intel_note: Option<&'static str>,
+}
+
+/// Run blocking work (launchctl, tar, sockets) on its own thread, never on the UI thread.
+fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<Option<T>> {
+    Task::perform(
+        async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            rx.await.ok()
+        },
+        |x| x,
+    )
+}
+
+fn internal() -> Fault {
+    Fault::Failed("a background task stopped unexpectedly".into())
+}
+
+/// `Contents/Resources` of the running app, when it runs from a bundle.
+fn bundle_resources() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let res = exe.parent()?.parent()?.join("Resources");
+    local::runtime_files(&res, std::env::consts::ARCH).is_some_and(|(_, meta)| meta.is_file()).then_some(res)
+}
+
+fn is_local_volume(dir: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return true };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid path string and `st` a properly sized out-buffer.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return true; // not created yet: judged by its path alone
+    }
+    st.f_flags & (libc::MNT_LOCAL as u32) != 0
+}
+
+/// F9: folders a background job can't use without a consent prompt it cannot show.
+pub fn protected(home: &Path, dir: &Path) -> bool {
+    let d = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let h = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let under_home = ["Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/CloudStorage"];
+    under_home.iter().any(|s| d.starts_with(h.join(s)) || dir.starts_with(home.join(s)))
+        || d.starts_with("/Volumes")
+        || d.starts_with("/Network")
+        || !is_local_volume(&d)
+}
+
+fn show_in_finder(log: &Path) {
+    let mut c = std::process::Command::new("/usr/bin/open");
+    if log.exists() {
+        c.arg("-R").arg(log);
+    } else if let Some(dir) = log.parent().filter(|d| d.exists()) {
+        c.arg(dir);
+    } else {
+        return;
+    }
+    let _ = c.spawn();
+}
+
+/// Steps before the server starts: folder, port, env file, mode, runtime install or upgrade.
+fn prepare(p: Paths, home: PathBuf, library: Option<PathBuf>, res: Option<PathBuf>) -> Result<Prepared, Fault> {
+    let fail = |e: LocalError| Fault::Failed(e.to_string());
+    let env_text = std::fs::read_to_string(&p.env).ok();
+    let lib = library
+        .or_else(|| env_text.as_deref().and_then(local::library_of))
+        .unwrap_or_else(|| home.join("Music/Tapedeck"));
+    if !(local::is_loaded() && local::healthy(local::PORT)) {
+        match local::port_state(local::PORT) {
+            PortState::Free => {}
+            PortState::Other => return Err(Fault::PortBusy),
+            PortState::Tapedeck => {
+                // F4: a hand-made server for the same env file: use it and install nothing.
+                let token = env_text.as_deref().and_then(local::owner_token);
+                if !local::is_loaded() && token.is_some_and(|t| local::token_works(local::PORT, &t)) {
+                    local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
+                    return Ok(Prepared { reused: true, ..Default::default() });
+                }
+                if !local::is_loaded() {
+                    return Err(Fault::PortBusy);
+                }
+            }
+        }
+    }
+    std::fs::create_dir_all(&lib).map_err(|e| fail(e.into()))?;
+    local::write_env(&p, &lib).map_err(fail)?;
+    local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
+    let installed = std::fs::read_to_string(p.runtime.join("RUNTIME.json")).ok();
+    let Some(res) = res else {
+        return if installed.is_some() {
+            Ok(Prepared::default())
+        } else {
+            Err(Fault::Failed("this copy of Tapedeck has no server inside; download the app again".into()))
+        };
+    };
+    let (_, meta) = local::runtime_files(&res, std::env::consts::ARCH).ok_or_else(internal)?;
+    let bundled = std::fs::read_to_string(meta).map_err(|e| fail(e.into()))?;
+    if !local::needs_runtime_update(&bundled, installed.as_deref()) {
+        return Ok(Prepared::default());
+    }
+    let previous = local::current_build(&p).filter(|_| installed.is_some());
+    match local::install_runtime(&res, &p, std::env::consts::ARCH) {
+        Ok(()) => Ok(Prepared { previous, ..Default::default() }),
+        Err(LocalError::Runtime(_)) if previous.is_some() => Ok(Prepared { upgrade_failed: true, ..Default::default() }),
+        Err(e) => Err(fail(e)),
+    }
+}
+
+/// Tokens, agent, health, then the owner check that `sign_in` relies on: the token goes to 127.0.0.1:4540 only
+/// when this user's process (our launchd job, when it runs) is the one listening; otherwise F3.
+fn start(p: Paths, prep: Prepared) -> Result<Prepared, Fault> {
+    let prep = start_server(p, prep)?;
+    if local::token_target_ok(local::PORT) { Ok(prep) } else { Err(Fault::PortBusy) }
+}
+
+/// Rolls back to the previous runtime when a fresh upgrade never answers (F8).
+fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
+    if prep.reused {
+        return Ok(prep);
+    }
+    local::init_tokens(&p).map_err(|e| Fault::Failed(e.to_string()))?;
+    let launch = |p: &Paths| -> Result<(), Fault> {
+        if local::is_loaded() && local::healthy(local::PORT) {
+            return Ok(());
+        }
+        match local::bootstrap(p) {
+            Ok(()) => {}
+            Err(LocalError::Launchd { disabled: true, .. }) => return Err(Fault::SwitchedOff),
+            Err(e) => return Err(if local::is_disabled() { Fault::SwitchedOff } else { Fault::Failed(e.to_string()) }),
+        }
+        local::wait_healthy(local::PORT, HEALTH_BUDGET)
+            .map_err(|_| if local::is_disabled() { Fault::SwitchedOff } else { Fault::Stopped })
+    };
+    match launch(&p) {
+        Ok(()) => Ok(prep),
+        Err(Fault::Stopped) if prep.previous.is_some() => {
+            let prev = prep.previous.take().unwrap_or_default();
+            local::point_current(&p, &prev).map_err(|e| Fault::Failed(e.to_string()))?;
+            local::bootout_and_wait(&p).map_err(|e| Fault::Failed(e.to_string()))?;
+            launch(&p)?;
+            prep.upgrade_failed = true;
+            Ok(prep)
+        }
+        Err(f) => Err(f),
+    }
+}
+
+impl Setup {
+    /// `dev`: TAPEDECK_TOKEN is set (dev path, no setup). `signed_in`: the player already has a session.
+    pub fn boot(dev: bool, signed_in: bool) -> (Self, Task<Msg>) {
+        let home = local::home();
+        let p = local::paths(&home);
+        let mode = local::read_mode(&p);
+        let mut s = Setup {
+            p,
+            home,
+            dev,
+            stage: Stage::Off,
+            mode,
+            library: None,
+            fault: None,
+            first_run: false,
+            ready: false,
+            continued: None,
+            offline: false,
+            polling: false,
+            fails: 0,
+            down_since: None,
+            lan: None,
+            menu: None,
+            menu_tried: false,
+            intel_note: None,
+        };
+        s.refresh_intel_note();
+        if dev {
+            return (s, Task::none());
+        }
+        let task = match mode {
+            Some(Mode::Local) => s.run(),
+            Some(Mode::Remote) => Task::none(),
+            None if signed_in => Task::none(),
+            None => {
+                let existing = std::fs::read_to_string(&s.p.env).ok().as_deref().and_then(local::library_of);
+                s.stage = Stage::Choose(Choice {
+                    local: true,
+                    folder: s.home.join("Music/Tapedeck"),
+                    existing,
+                    folder_error: false,
+                });
+                Task::none()
+            }
+        };
+        (s, Task::batch([task, Task::done(Msg::Poll)]))
+    }
+
+    /// Decided by the unpacked runtime's RUNTIME.json and this CPU (`local::intel_note`).
+    fn refresh_intel_note(&mut self) {
+        let installed = std::fs::read_to_string(self.p.runtime.join("RUNTIME.json")).ok();
+        self.intel_note = local::intel_note(installed.as_deref(), std::env::consts::ARCH);
+    }
+
+    fn run(&mut self) -> Task<Msg> {
+        self.stage = Stage::Working(Step::Unpacking);
+        self.fault = None;
+        let (p, home, lib) = (self.p.clone(), self.home.clone(), self.library.clone());
+        blocking(move || prepare(p, home, lib, bundle_resources())).map(|r| Msg::Prepared(r.unwrap_or_else(|| Err(internal()))))
+    }
+
+    fn sign_in(&mut self, app: &mut App) -> Task<Msg> {
+        self.stage = Stage::Working(Step::SigningIn);
+        let token = std::fs::read_to_string(&self.p.env).ok().as_deref().and_then(local::owner_token);
+        let Some(token) = token else {
+            self.fault = Some(Fault::Failed("the env file has no owner token".into()));
+            return Task::none();
+        };
+        self.mode = Some(Mode::Local);
+        self.stage = Stage::Off;
+        self.ready = self.first_run;
+        if let Some(t0) = self.continued.take() {
+            eprintln!("setup: signed in {:.1} s after Continue", t0.elapsed().as_secs_f32());
+        }
+        let session = Session { base: local::LOCAL_BASE.to_owned(), token };
+        Task::batch([app.update(AppMsg::LoginDone(Ok(session))).map(Msg::App), Task::done(Msg::Poll)])
+    }
+
+    pub fn update(&mut self, m: Msg, app: &mut App) -> Task<Msg> {
+        match m {
+            Msg::App(m) => app.update(m).map(Msg::App),
+            Msg::ChooseLocal(local) => {
+                if let Stage::Choose(c) = &mut self.stage {
+                    c.local = local;
+                }
+                Task::none()
+            }
+            Msg::ChangeFolder => {
+                let Stage::Choose(c) = &mut self.stage else { return Task::none() };
+                let music = self.home.join("Music");
+                loop {
+                    let picked = rfd::FileDialog::new()
+                        .set_title(CHANGE_FOLDER)
+                        .set_directory(if music.is_dir() { &music } else { &self.home })
+                        .set_can_create_directories(true)
+                        .pick_folder();
+                    let Some(dir) = picked else { break };
+                    if protected(&self.home, &dir) {
+                        c.folder_error = true;
+                        menu::warn(PROTECTED);
+                        continue; // the picker opens again
+                    }
+                    c.folder = dir;
+                    c.folder_error = false;
+                    break;
+                }
+                Task::none()
+            }
+            Msg::Continue => {
+                let Stage::Choose(c) = &self.stage else { return Task::none() };
+                if !c.local {
+                    if let Err(e) = local::write_mode(&self.p, Mode::Remote) {
+                        self.fault = Some(Fault::Failed(e.to_string()));
+                        return Task::none();
+                    }
+                    self.mode = Some(Mode::Remote);
+                    self.stage = Stage::Off;
+                    return app.update(AppMsg::Go(Route::Login)).map(Msg::App);
+                }
+                if c.existing.is_none() && protected(&self.home, &c.folder) {
+                    if let Stage::Choose(c) = &mut self.stage {
+                        c.folder_error = true;
+                    }
+                    return Task::none();
+                }
+                self.library = Some(c.existing.clone().unwrap_or_else(|| c.folder.clone()));
+                self.first_run = true;
+                self.continued = Some(Instant::now());
+                self.run()
+            }
+            Msg::Prepared(Err(f)) | Msg::Started(Err(f)) => {
+                self.fault = Some(f);
+                Task::none()
+            }
+            Msg::Prepared(Ok(prep)) => {
+                self.stage = Stage::Working(Step::Starting);
+                let p = self.p.clone();
+                blocking(move || start(p, prep)).map(|r| Msg::Started(r.unwrap_or_else(|| Err(internal()))))
+            }
+            Msg::Started(Ok(prep)) => {
+                self.refresh_intel_note();
+                let t = self.sign_in(app);
+                if prep.upgrade_failed {
+                    self.fault = Some(Fault::UpgradeFailed);
+                }
+                t
+            }
+            Msg::TryAgain => self.run(),
+            Msg::RestartServer => {
+                let p = self.p.clone();
+                blocking(move || {
+                    let r = if local::is_loaded() { local::restart() } else { local::bootstrap(&p) };
+                    r.map_err(|e| match e {
+                        LocalError::Launchd { disabled: true, .. } => Fault::SwitchedOff,
+                        e => Fault::Failed(e.to_string()),
+                    })
+                })
+                .map(|r| Msg::Restarted(r.unwrap_or_else(|| Err(internal()))))
+            }
+            Msg::Restarted(Ok(())) => {
+                // A setup that stopped on F6 continues once the server answers again.
+                if matches!(self.stage, Stage::Working(_)) {
+                    return self.run();
+                }
+                Task::none()
+            }
+            Msg::Restarted(Err(f)) => {
+                self.fault = Some(f);
+                Task::none()
+            }
+            Msg::ShowLog => {
+                show_in_finder(&self.p.log);
+                Task::none()
+            }
+            Msg::DismissFault => {
+                self.fault = None;
+                Task::none()
+            }
+            Msg::DismissReady => {
+                self.ready = false;
+                Task::none()
+            }
+            Msg::Poll => {
+                if self.polling || self.dev {
+                    return Task::none();
+                }
+                self.polling = true;
+                let watch = matches!(self.stage, Stage::Off) && self.mode == Some(Mode::Local);
+                blocking(move || {
+                    let healthy = watch.then(|| local::healthy(local::PORT));
+                    let disabled = healthy == Some(false) && local::is_disabled();
+                    Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address() }
+                })
+                .map(|m| m.unwrap_or(Msg::Polled { healthy: None, online: true, disabled: false, lan: None }))
+            }
+            Msg::Polled { healthy, online, disabled, lan } => {
+                self.polling = false;
+                self.offline = !online;
+                self.lan = lan;
+                if let Some(bar) = &self.menu {
+                    bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
+                }
+                match healthy {
+                    Some(true) => {
+                        self.fails = 0;
+                        self.down_since = None;
+                        if matches!(self.fault, Some(Fault::Stopped | Fault::SwitchedOff)) {
+                            self.fault = None;
+                        }
+                    }
+                    Some(false) => {
+                        self.fails += 1;
+                        let since = *self.down_since.get_or_insert_with(Instant::now);
+                        if self.fault.is_none() && self.fails >= DOWN_POLLS && since.elapsed() >= DOWN_GRACE {
+                            self.fault = Some(if disabled { Fault::SwitchedOff } else { Fault::Stopped });
+                        }
+                    }
+                    None => {}
+                }
+                Task::none()
+            }
+            Msg::MenuTick => {
+                if !self.menu_tried {
+                    self.menu_tried = true;
+                    self.menu = menu::Bar::new(self.intel_note.is_some());
+                    if let Some(bar) = &self.menu {
+                        bar.set_lan(self.mode == Some(Mode::Local), self.lan.as_deref());
+                    }
+                }
+                let actions = self.menu.as_ref().map(menu::Bar::poll).unwrap_or_default();
+                let tasks: Vec<_> = actions.into_iter().map(|a| self.menu_action(a)).collect();
+                Task::batch(tasks)
+            }
+            Msg::Removed(Ok(())) => {
+                menu::info(menu::REMOVED);
+                let _ = app.update(AppMsg::SignOut);
+                iced::exit()
+            }
+            Msg::Removed(Err(e)) => {
+                menu::warn(&format!("Tapedeck couldn't remove its server: {e}"));
+                Task::none()
+            }
+        }
+    }
+
+    fn menu_action(&mut self, a: menu::Action) -> Task<Msg> {
+        let local = self.mode == Some(Mode::Local);
+        match a {
+            menu::Action::IntelNote => {
+                menu::warn(self.intel_note.unwrap_or(local::INTEL_NOTE));
+                Task::none()
+            }
+            menu::Action::ShowLog if local => self.update_self(Msg::ShowLog),
+            menu::Action::Restart if local => self.update_self(Msg::RestartServer),
+            menu::Action::Remove if local => match menu::confirm_remove() {
+                None => Task::none(),
+                Some(delete_data) => {
+                    let p = self.p.clone();
+                    blocking(move || local::uninstall(&p, delete_data).map_err(|e| e.to_string()))
+                        .map(|r| Msg::Removed(r.unwrap_or_else(|| Err("a background task stopped".into()))))
+                }
+            },
+            _ => {
+                menu::info(menu::NOTHING_HERE);
+                Task::none()
+            }
+        }
+    }
+
+    /// Messages that never touch the player.
+    fn update_self(&mut self, m: Msg) -> Task<Msg> {
+        Task::done(m)
+    }
+
+    pub fn subscription(&self) -> Subscription<Msg> {
+        let menu = iced::time::every(Duration::from_millis(250)).map(|_| Msg::MenuTick);
+        if self.dev {
+            return menu;
+        }
+        Subscription::batch([menu, iced::time::every(Duration::from_secs(5)).map(|_| Msg::Poll)])
+    }
+}
+
+// ---------------------------------------------------------------- views
+
+type El<'a> = Element<'a, Msg>;
+
+fn t<'a>(s: impl text::IntoFragment<'a>, ty: Type, color: Color) -> text::Text<'a> {
+    text(s).size(ty.size).line_height(text::LineHeight::Absolute(ty.line.into())).font(ty.font).color(color)
+}
+
+fn ico<'a>(cp: char, size: f32, color: Color) -> text::Text<'a> {
+    text(cp.to_string()).font(th::ICONS).size(size).color(color).center().width(size).height(size)
+}
+
+fn pill<'a>(label: &'a str, primary: bool, on: Msg) -> El<'a> {
+    let ink = if primary { th::INVERSE } else { th::TEXT };
+    button(container(t(label, th::BUTTON, ink)).center_y(th::BUTTON_H))
+        .padding([0.0, 16.0])
+        .height(th::BUTTON_H)
+        .style(move |_, status| {
+            let bg = match (primary, status) {
+                (true, _) => th::TEXT,
+                (false, button::Status::Hovered | button::Status::Pressed) => th::FILL_3,
+                (false, _) => th::FILL_2,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: ink,
+                border: th::radius(th::R_PILL),
+                ..Default::default()
+            }
+        })
+        .on_press(on)
+        .into()
+}
+
+fn card<'a>(body: impl Into<El<'a>>, width: f32) -> El<'a> {
+    container(body)
+        .padding(26)
+        .width(width)
+        .style(move |_| container::Style {
+            background: Some(th::PANEL.into()),
+            border: th::border(th::LINE, th::R_PANEL),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn option<'a>(selected: bool, title: &'a str, sub: &'a str, extra: Option<El<'a>>, on: Msg) -> El<'a> {
+    let dot = container(if selected { container(Space::new()).width(8).height(8).style(|_| dot(th::INVERSE)) } else { container(Space::new()) })
+        .center(18)
+        .style(move |_| container::Style {
+            background: selected.then_some(Background::Color(th::ACCENT)),
+            border: th::border(if selected { th::ACCENT } else { th::LINE_2 }, 9.0),
+            ..Default::default()
+        });
+    let body = column![t(title, th::TITLE, th::TEXT), t(sub, th::SECONDARY, th::TEXT_2)].push(extra).spacing(th::S4);
+    button(row![dot, body].spacing(th::S12))
+        .padding(th::S16)
+        .width(Length::Fill)
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(match status {
+                button::Status::Hovered if !selected => th::FILL_2,
+                _ if selected => th::FILL_1,
+                _ => Color::TRANSPARENT,
+            })),
+            text_color: th::TEXT,
+            border: th::border(if selected { th::ACCENT } else { th::LINE_2 }, th::R_BOX),
+            ..Default::default()
+        })
+        .on_press(on)
+        .into()
+}
+
+fn dot(c: Color) -> container::Style {
+    container::Style { background: Some(c.into()), border: th::radius(4.0), ..Default::default() }
+}
+
+fn backdrop<'a>(body: El<'a>) -> El<'a> {
+    container(body)
+        .center(Length::Fill)
+        .style(|_| container::Style { background: Some(th::window(th::FALLBACK_A, th::FALLBACK_B)), ..Default::default() })
+        .into()
+}
+
+fn offline_banner<'a>() -> El<'a> {
+    let b = container(row![ico(th::icon::WARNING, 16.0, th::WARN), t(OFFLINE, th::BODY_SM, th::TEXT)].spacing(th::S8))
+        .padding([10.0, 16.0])
+        .style(|_| container::Style {
+            background: Some(th::SOLID_2.into()),
+            border: th::border(th::fade(th::WARN, 0.5), th::R_PILL),
+            ..Default::default()
+        });
+    container(b).center_x(Length::Fill).padding(Padding { top: 18.0, ..Padding::ZERO }).into()
+}
+
+/// The Intel Mac security note, shown under the setup title so it is visible without scrolling.
+fn intel_note_box<'a>(note: Option<&'static str>) -> Option<El<'a>> {
+    let note = note?;
+    let body = row![ico(th::icon::WARNING, 16.0, th::WARN), t(note, th::SECONDARY, th::TEXT).width(Length::Fill)].spacing(th::S8);
+    Some(
+        container(body)
+            .padding([10.0, 12.0])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(th::FILL_1.into()),
+                border: th::border(th::fade(th::WARN, 0.5), th::R_BOX),
+                ..Default::default()
+            })
+            .into(),
+    )
+}
+
+fn fault_body<'a>(f: &'a Fault, in_setup: bool) -> El<'a> {
+    let (msg, log, buttons): (&str, bool, Vec<El<'a>>) = match f {
+        Fault::PortBusy => (PORT_BUSY, false, vec![pill(TRY_AGAIN, true, Msg::TryAgain)]),
+        Fault::SwitchedOff => (SWITCHED_OFF, false, vec![pill(TRY_AGAIN, true, Msg::TryAgain)]),
+        Fault::Stopped => {
+            (STOPPED, true, vec![pill(RESTART_SERVER, true, Msg::RestartServer), pill(SHOW_LOG, false, Msg::ShowLog)])
+        }
+        Fault::UpgradeFailed => {
+            (UPGRADE_FAILED, true, vec![pill("OK", true, Msg::DismissFault), pill(SHOW_LOG, false, Msg::ShowLog)])
+        }
+        Fault::Failed(e) => {
+            let again = if in_setup { Msg::TryAgain } else { Msg::DismissFault };
+            (e.as_str(), true, vec![pill(TRY_AGAIN, true, again), pill(SHOW_LOG, false, Msg::ShowLog)])
+        }
+    };
+    let head = row![ico(th::icon::WARNING, 20.0, th::WARN), t(msg, th::BODY, th::TEXT).width(Length::Fill)].spacing(th::S12);
+    let mut c = column![head].spacing(th::S16);
+    if log {
+        c = c.push(t(LOG_LINE, th::SECONDARY_SM, th::TEXT_3).font(th::MONO));
+    }
+    c.push(row(buttons).spacing(th::S8)).into()
+}
+
+impl Setup {
+    fn choose_view<'a>(&'a self, c: &'a Choice) -> El<'a> {
+        let folder: El<'a> = match &c.existing {
+            Some(lib) => t(format!("{USING_FOLDER} {}", lib.display()), th::SECONDARY_SM, th::TEXT_3).into(),
+            None => {
+                let mut col = column![t(format!("{}", c.folder.display()), th::SECONDARY_SM, th::TEXT_3).font(th::MONO)]
+                    .spacing(th::S8);
+                if c.local {
+                    col = col.push(pill(CHANGE_FOLDER, false, Msg::ChangeFolder));
+                }
+                if c.folder_error {
+                    col = col.push(t(PROTECTED, th::SECONDARY, th::DANGER));
+                }
+                col.into()
+            }
+        };
+        let body = column![row![ico(th::icon::VINYL, 26.0, th::ACCENT), t(TITLE, th::PAGE_TITLE, th::TEXT)].spacing(th::S12)]
+            .push(intel_note_box(self.intel_note))
+            .push(column![
+            option(c.local, LOCAL, LOCAL_SUB, Some(folder), Msg::ChooseLocal(true)),
+            option(!c.local, REMOTE, REMOTE_SUB, None, Msg::ChooseLocal(false)),
+            container(pill(CONTINUE, true, Msg::Continue)).align_right(Length::Fill),
+        ].spacing(th::S16))
+        .push(self.fault.as_ref().map(|f| fault_body(f, false)))
+        .spacing(th::S16);
+        card(body, 520.0)
+    }
+
+    fn working_view(&self, step: Step) -> El<'_> {
+        let line = |s: Step, label: &'static str| -> El<'_> {
+            let order = |x: Step| x as u8;
+            let (glyph, color) = if order(s) < order(step) {
+                (th::icon::CHECK_CIRCLE, th::ACCENT)
+            } else if s == step {
+                (th::icon::REFRESH, if self.fault.is_some() { th::DANGER } else { th::ACCENT })
+            } else {
+                (th::icon::NOTE, th::TEXT_3)
+            };
+            let ink = if order(s) <= order(step) { th::TEXT } else { th::TEXT_3 };
+            row![ico(glyph, 16.0, color), t(label, th::BODY, ink)].spacing(th::S12).into()
+        };
+        let mut body = column![row![ico(th::icon::VINYL, 26.0, th::ACCENT), t(TITLE, th::PAGE_TITLE, th::TEXT)].spacing(th::S12)]
+            .push(intel_note_box(self.intel_note))
+            .push(column![line(Step::Unpacking, STEP_UNPACK), line(Step::Starting, STEP_START), line(Step::SigningIn, STEP_SIGN_IN)]
+                .spacing(th::S12))
+        .spacing(th::S20);
+        if let Some(f) = &self.fault {
+            body = body.push(fault_body(f, true));
+        }
+        card(body, 520.0)
+    }
+
+    fn ready_card(&self) -> El<'_> {
+        let lan: El<'_> = match &self.lan {
+            Some(a) => column![t(PHONES, th::SECONDARY, th::TEXT_2), t(a.as_str(), th::TITLE, th::ACCENT).font(th::MONO)]
+                .spacing(th::S2)
+                .into(),
+            None => t(NO_LAN, th::SECONDARY, th::TEXT_2).into(),
+        };
+        let body = row![
+            ico(th::icon::CHECK_CIRCLE, 20.0, th::ACCENT),
+            column![t(READY, th::TITLE, th::TEXT), lan].spacing(th::S4).width(Length::Fill),
+            pill("Got it", false, Msg::DismissReady),
+        ]
+        .spacing(th::S12)
+        .align_y(iced::Center);
+        let c = container(body).padding(th::S16).width(460).style(|_| container::Style {
+            background: Some(th::SOLID.into()),
+            border: th::border(th::LINE_2, th::R_BOX),
+            ..Default::default()
+        });
+        container(c).align_bottom(Length::Fill).center_x(Length::Fill).padding(Padding { bottom: 96.0, ..Padding::ZERO }).into()
+    }
+}
+
+/// The whole window: the setup screens while setup runs, otherwise the player with any overlay on top.
+pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M) -> Element<'a, M> {
+    let screen: Option<El<'a>> = match &s.stage {
+        Stage::Off => None,
+        Stage::Choose(c) => Some(backdrop(s.choose_view(c))),
+        Stage::Working(step) => Some(backdrop(s.working_view(*step))),
+    };
+    let mut layers = match screen {
+        Some(sc) => stack![sc.map(wrap)],
+        None => {
+            let mut l = stack![player];
+            if let Some(f) = &s.fault {
+                let scrim = container(card(fault_body(f, false), 520.0))
+                    .center(Length::Fill)
+                    .style(|_| container::Style { background: Some(th::SCRIM.into()), ..Default::default() });
+                l = l.push(El::from(scrim).map(wrap));
+            } else if s.ready {
+                l = l.push(s.ready_card().map(wrap));
+            }
+            l
+        }
+    };
+    if s.offline {
+        layers = layers.push(offline_banner().map(wrap));
+    }
+    layers.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_folders_are_refused() {
+        let home = Path::new("/Users/jane");
+        for bad in ["Desktop/m", "Documents/Music", "Downloads", "Library/Mobile Documents/com~apple~CloudDocs/m"] {
+            assert!(protected(home, &home.join(bad)), "{bad} should be refused");
+        }
+        assert!(protected(home, Path::new("/Volumes/USB/music")));
+        assert!(!protected(home, &home.join("Music/Tapedeck")));
+        assert!(!protected(home, &home.join("Tapedeck Music")));
+    }
+
+}

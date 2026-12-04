@@ -1,0 +1,312 @@
+use crate::types::*;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use url::Url;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("signed out (401)")]
+    Unauthorized,
+    #[error("not found")]
+    NotFound,
+    #[error("server said {0}")]
+    Status(u16),
+    #[error("network: {0}")]
+    Network(String),
+    #[error("bad server address: {0}")]
+    Url(String),
+    #[error("bad answer from the server: {0}")]
+    Decode(String),
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::Network(e.without_url().to_string())
+    }
+}
+
+/// `PUT /api/permissions` body that changes one permission only.
+pub fn permission_body(p: Permission, on: bool) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    m.insert(p.key().to_owned(), serde_json::Value::Bool(on));
+    serde_json::Value::Object(m)
+}
+
+/// Cheap to clone: `reqwest::Client` is an `Arc` inside, so every UI task can own one.
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base: Url,
+    token: Option<String>,
+}
+
+impl Client {
+    pub fn new(base: &str, token: Option<String>) -> Result<Self, Error> {
+        let mut base = Url::parse(base).map_err(|e| Error::Url(e.to_string()))?;
+        if !base.path().ends_with('/') {
+            base.set_path(&format!("{}/", base.path()));
+        }
+        Ok(Self { http: reqwest::Client::new(), base, token })
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    pub fn without_token(&self) -> Self {
+        Self { token: None, ..self.clone() }
+    }
+
+    pub fn with_token(&self, token: String) -> Self {
+        Self { token: Some(token), ..self.clone() }
+    }
+
+    /// `path` is relative, e.g. `api/feed`. Query pairs are appended encoded.
+    pub fn url(&self, path: &str, query: &[(&str, &str)]) -> Url {
+        let mut u = self.base.join(path).expect("static API path");
+        if !query.is_empty() {
+            u.query_pairs_mut().extend_pairs(query);
+        }
+        u
+    }
+
+    /// For players that can't set headers (`<audio>`, the native streamer): `?t=<token>`.
+    pub fn stream_url(&self, video_id: &str) -> String {
+        let mut u = self.url(&format!("api/stream/{video_id}"), &[]);
+        if let Some(t) = &self.token {
+            u.query_pairs_mut().append_pair("t", t);
+        }
+        u.into()
+    }
+
+    /// Cover art proxied through the server (Google never sees the client), sized `px`.
+    pub fn cover_url(&self, cover: &str, px: u32) -> String {
+        let px = px.to_string();
+        let mut q = vec![("u", cover), ("s", px.as_str())];
+        if let Some(t) = &self.token {
+            q.push(("t", t));
+        }
+        self.url("api/cover", &q).into()
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T, Error> {
+        let mut req = self.http.get(self.url(path, query));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        Self::decode(req.send().await?).await
+    }
+
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<T, Error> {
+        let mut req = self.http.request(method, self.url(path, &[])).json(&body);
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        Self::decode(req.send().await?).await
+    }
+
+    async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, Error> {
+        match resp.status().as_u16() {
+            // The server answered; a body that doesn't parse is not "unreachable".
+            200..=299 => resp.json().await.map_err(|e| Error::Decode(e.without_url().to_string())),
+            401 => Err(Error::Unauthorized),
+            404 => Err(Error::NotFound),
+            s => Err(Error::Status(s)),
+        }
+    }
+
+    pub async fn login(&self, username: &str, password: &str) -> Result<Login, Error> {
+        self.send_json(
+            reqwest::Method::POST,
+            "api/login",
+            json!({ "username": username, "password": password }),
+        )
+        .await
+    }
+
+    pub async fn feed(&self, refresh: bool) -> Result<Feed, Error> {
+        let q: &[(&str, &str)] = if refresh { &[("refresh", "1")] } else { &[] };
+        self.get("api/feed", q).await
+    }
+
+    pub async fn search(&self, q: &str, limit: u32) -> Result<SearchAll, Error> {
+        let limit = limit.to_string();
+        self.get("api/search", &[("q", q), ("kind", "all"), ("limit", &limit)]).await
+    }
+
+    /// One kind only (`songs`, `albums` or `artists`): the server answers a plain list.
+    pub async fn search_kind(&self, q: &str, kind: &str, limit: u32) -> Result<Vec<Track>, Error> {
+        let limit = limit.to_string();
+        self.get("api/search", &[("q", q), ("kind", kind), ("limit", &limit)]).await
+    }
+
+    pub async fn album(&self, id: &str) -> Result<Album, Error> {
+        self.get(&format!("api/album/{id}"), &[]).await
+    }
+
+    pub async fn artist(&self, id: &str) -> Result<Artist, Error> {
+        self.get(&format!("api/artist/{id}"), &[]).await
+    }
+
+    pub async fn playlist(&self, id: &str) -> Result<Playlist, Error> {
+        self.get(&format!("api/playlist/{id}"), &[]).await
+    }
+
+    pub async fn radio(&self, video_id: &str) -> Result<Vec<Track>, Error> {
+        self.get(&format!("api/radio/{video_id}"), &[]).await
+    }
+
+    pub async fn lyrics(&self, video_id: &str) -> Result<Option<Lyrics>, Error> {
+        match self.get(&format!("api/lyrics/{video_id}"), &[]).await {
+            Ok(l) => Ok(Some(l)),
+            Err(Error::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What to play when the queue runs out. `exclude` = video ids already queued.
+    pub async fn autoplay(&self, video_id: &str, exclude: &[String], limit: u32) -> Result<Vec<Track>, Error> {
+        let ex = exclude.join(",");
+        let limit = limit.to_string();
+        self.get(&format!("api/autoplay/{video_id}"), &[("exclude", &ex), ("limit", &limit)]).await
+    }
+
+    pub async fn library(&self, limit: u32) -> Result<Vec<Track>, Error> {
+        let limit = limit.to_string();
+        self.get("api/library", &[("limit", &limit)]).await
+    }
+
+    pub async fn likes(&self) -> Result<Vec<Track>, Error> {
+        self.get("api/likes", &[]).await
+    }
+
+    pub async fn jobs(&self, limit: u32) -> Result<Vec<Job>, Error> {
+        let limit = limit.to_string();
+        self.get("api/jobs", &[("limit", &limit)]).await
+    }
+
+    pub async fn event(&self, track: &Track, event: Event) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::POST, "api/events", json!({ "track": track, "event": event }))
+            .await
+    }
+
+    pub async fn download(&self, items: &[DownloadItem]) -> Result<Job, Error> {
+        self.send_json(reqwest::Method::POST, "api/downloads", json!({ "items": items })).await
+    }
+
+    /// Warm the server's stream cache for the next songs (web player does this too).
+    pub async fn prefetch(&self, video_ids: &[String]) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::POST, "api/prefetch", json!({ "video_ids": video_ids })).await
+    }
+
+    /// End this device's session on the server.
+    pub async fn logout(&self) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::POST, "api/logout", json!({})).await
+    }
+
+    pub async fn track(&self, video_id: &str) -> Result<Track, Error> {
+        self.get(&format!("api/track/{video_id}"), &[]).await
+    }
+
+    /// No token needed: is there a tapedeck server at this address?
+    pub async fn health(&self) -> Result<Health, Error> {
+        self.http_get_open("api/health").await
+    }
+
+    async fn http_get_open<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+        let req = self.http.get(self.url(path, &[]));
+        // A dead LAN address would otherwise wait for the OS connect timeout (about a minute).
+        #[cfg(not(target_arch = "wasm32"))]
+        let req = req.timeout(std::time::Duration::from_secs(5));
+        Self::decode(req.send().await?).await
+    }
+
+    /// Change agent permissions (owner only); `body` is the subset to change.
+    pub async fn set_permissions(&self, body: serde_json::Value) -> Result<Permissions, Error> {
+        self.send_json(reqwest::Method::PUT, "api/permissions", body).await
+    }
+
+    /// Turn one agent permission on or off.
+    pub async fn set_permission(&self, p: Permission, on: bool) -> Result<Permissions, Error> {
+        self.set_permissions(permission_body(p, on)).await
+    }
+
+    /// Which download jobs an agent may undo: "off", "own" or "all".
+    pub async fn set_undo(&self, who: &str) -> Result<Permissions, Error> {
+        self.set_permissions(json!({ "undo": who })).await
+    }
+
+    pub async fn whoami(&self) -> Result<WhoAmI, Error> {
+        self.get("api/whoami", &[]).await
+    }
+
+    pub async fn status(&self) -> Result<Status, Error> {
+        self.get("api/status", &[]).await
+    }
+
+    pub async fn permissions(&self) -> Result<Permissions, Error> {
+        self.get("api/permissions", &[]).await
+    }
+
+    pub async fn spotify(&self, link: &str) -> Result<SpotifyImport, Error> {
+        self.get("api/spotify", &[("link", link)]).await
+    }
+
+    pub async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, Error> {
+        let limit = limit.to_string();
+        self.get("api/history", &[("limit", &limit)]).await
+    }
+
+    pub async fn private_rules(&self) -> Result<Vec<PrivateRule>, Error> {
+        self.get("api/private", &[]).await
+    }
+
+    pub async fn undo_job(&self, id: i64) -> Result<serde_json::Value, Error> {
+        self.send_json(reqwest::Method::POST, &format!("api/jobs/{id}/undo"), json!({})).await
+    }
+
+    pub async fn check_stream(&self) -> Result<YoutubeReach, Error> {
+        self.send_json(reqwest::Method::POST, "api/check-stream", json!({})).await
+    }
+
+    async fn delete(&self, path: &str) -> Result<serde_json::Value, Error> {
+        let mut req = self.http.delete(self.url(path, &[]));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        Self::decode(req.send().await?).await
+    }
+
+    pub async fn remove_history(&self, id: Option<i64>) -> Result<serde_json::Value, Error> {
+        match id {
+            Some(id) => self.delete(&format!("api/history/{id}")).await,
+            None => self.delete("api/history").await,
+        }
+    }
+
+    /// Hide from agents (owner only). Same body as the web player:
+    /// song `{kind:"song", key: video_id}`, album `{key: album_id, ref: title}`, artist `{key: name, ref: artist_id}`.
+    pub async fn add_private_rule(
+        &self,
+        kind: &str,
+        key: &str,
+        r#ref: Option<&str>,
+        label: &str,
+    ) -> Result<serde_json::Value, Error> {
+        self.send_json(
+            reqwest::Method::POST,
+            "api/private",
+            json!({ "kind": kind, "key": key, "ref": r#ref, "label": label }),
+        )
+        .await
+    }
+
+    pub async fn remove_private_rule(&self, id: i64) -> Result<serde_json::Value, Error> {
+        self.delete(&format!("api/private/{id}")).await
+    }
+}
