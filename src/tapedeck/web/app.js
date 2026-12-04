@@ -891,6 +891,7 @@ function pOpenNow() {
   closeMenu();
   $("#app").inert = true;
   slideUp(pnp);
+  $("#toast").classList.add("low");  // a toast already showing moves clear of the transport
   pLoadLyrics(current());
   $("#pnp-close").focus();
 }
@@ -898,6 +899,7 @@ function pCloseNow(from = 0) {
   if (pnp.hidden) return;
   pCloseSheet();
   slideDown(pnp, from);
+  $("#toast").classList.remove("low");
   $("#app").inert = false;
   $("#cap-open").focus();
 }
