@@ -1,16 +1,21 @@
 <div align="center">
 
+<img src="src/tapedeck/web/icon-512.png" width="96" alt="tapedeck icon">
+
 # tapedeck
 
-**A self-hosted music backend for YouTube Music and Spotify. Search, stream and download into Navidrome. No Google or Spotify account needed.**
+**Search any song, play it ad-free and keep it in your own music library.**<br>
+A self-hosted music backend for YouTube Music and Spotify, with a Mac app, a web UI and an MCP server. No Google or Spotify account needed.
 
+[**Download for Mac**](https://gettapedeck.pages.dev/download) · [Website](https://gettapedeck.pages.dev) · [Run it as a server](#quick-start)
+
+[![Release](https://img.shields.io/github/v/release/codeclawd/tapedeck?label=mac%20app&color=5FD4A8)](https://github.com/codeclawd/tapedeck/releases/latest)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![uv](https://img.shields.io/badge/packaged%20with-uv-DE5FE9)](https://docs.astral.sh/uv/)
 [![MCP server](https://img.shields.io/badge/MCP-server-000000)](https://modelcontextprotocol.io/)
 [![Navidrome](https://img.shields.io/badge/works%20with-Navidrome-0084FF)](https://www.navidrome.org/)
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-![tapedeck web UI: the Discover page with Quick picks and playlist shelves](docs/screenshots/discover.jpg)
+![The tapedeck Mac app on its Discover page, with a song playing](docs/screenshots/mac-discover.jpg)
 
 </div>
 
@@ -18,29 +23,39 @@ tapedeck works like Sonarr or Lidarr, but for single songs and albums you pick y
 
 It needs no Google account, no Spotify account and no API keys. It reads only public pages and endpoints.
 
+## Mac app
+
+**[Download Tapedeck for Mac](https://gettapedeck.pages.dev/download)** (macOS 13 or newer, Apple silicon and Intel).
+
+Open the DMG and drag Tapedeck to Applications. The first launch sets up the server for you, with no Terminal. It asks you to create a username and password, then shows the address your phone can open on the same Wi-Fi. A short tour points out Search, Discover, Library, your account and Lyrics.
+
+The app is not signed by Apple yet, so macOS blocks the first launch. Open System Settings → Privacy & Security and click **Open Anyway**.
+
 ## Features
 
-- **Search YouTube Music** for songs, albums and artists, from the terminal or the web UI.
-- **Import from Spotify.** Paste a public playlist, album or track link. tapedeck matches each track to YouTube Music and skips any track it can't match with confidence.
+### Listen
+
+- **Search YouTube Music** for songs, albums and artists, from the Mac app, the web UI or the terminal.
 - **Stream through your own server.** The server proxies the audio, so your phone never talks to Google. Range requests work, so you can seek.
-- **Download into Navidrome.** You get AAC `.m4a` files in `Artist/Album/NN Title.m4a`, with tags and cover art and no re-encode. If you set the `NAVIDROME_*` variables, tapedeck asks Navidrome to rescan after each download and undo. That helps when Navidrome's file watcher can't see the folder.
-- **Undo any download.** tapedeck logs each job and the files it wrote. `tapedeck undo JOB` deletes those files, then removes any album or artist folders left empty.
 - **Genius, a personal home feed with no account.** It learns from what you finish, like and skip in tapedeck. The ranker follows the published YouTube recommender papers: consensus across radios, how much you like each artist, churn between refreshes, and a share of new artists. Shelves include Quick picks, Listen again, artist mixes, Because you played, New to you and new releases.
 - **Autoplay.** When your queue runs out, tapedeck keeps playing songs that fit, ranked by the same Genius model.
 - **Synced lyrics** from YouTube Music and [LRCLIB](https://lrclib.net/), line by line when timings exist, plain text when they don't.
-- **A web UI** in plain HTML and JavaScript with no build step: Discover, Search, Library, Activity, Privacy and System.
-- **A JSON HTTP API** for your own client apps. It sticks to plain HTTP/1.1, so old devices (even iOS 13) can use it. See [`docs/api.md`](docs/api.md).
+
+### Keep
+
+- **Import from Spotify.** Paste a public playlist, album or track link. tapedeck matches each track to YouTube Music and skips any track it can't match with confidence.
+- **Download into Navidrome.** You get AAC `.m4a` files in `Artist/Album/NN Title.m4a`, with tags and cover art and no re-encode. If you set the `NAVIDROME_*` variables, tapedeck asks Navidrome to rescan after each download and undo. That helps when Navidrome's file watcher can't see the folder.
+- **Undo any download.** tapedeck logs each job and the files it wrote. `tapedeck undo JOB` deletes those files, then removes any album or artist folders left empty.
+
+### Share and connect
+
 - **Accounts for the people you live with.** Each person gets a username and password and their own history, likes and feed. The downloaded library is shared.
+- **A web UI** in plain HTML and JavaScript with no build step: Discover, Search, Library, Activity, Privacy and System. It installs to an iPhone Home Screen and opens full screen.
+- **A JSON HTTP API** for your own client apps. It sticks to plain HTTP/1.1, so old devices (even iOS 13) can use it. See [`docs/api.md`](docs/api.md).
 - **An MCP server for AI agents.** Claude and other agents can search, play radio, read your taste and queue downloads. You control what they may do.
 - **Privacy rules for agents.** Hide a song, artist or album, and agents no longer see it in your library, feed, likes, taste or download history. Public catalog search stays unfiltered, because an empty result would give the rule away. The filter also blocks indirect leaks, such as autoplay results built from a hidden song.
 
 ![Searching for an artist in the tapedeck web UI, with play and download buttons on each song](docs/screenshots/search.jpg)
-
-## Mac app
-
-**[Download Tapedeck for Mac](https://github.com/codeclawd/tapedeck/releases/latest/download/Tapedeck.dmg)** (macOS 13 or newer, Apple silicon and Intel).
-
-Open the DMG and drag Tapedeck to Applications. The first launch sets up the server for you, with no Terminal: it asks you to create a username and password, then shows the address your phone can open on the same Wi-Fi. The app is not signed by Apple yet, so macOS blocks the first launch. Open System Settings → Privacy & Security and click **Open Anyway**.
 
 ## Quick start
 
