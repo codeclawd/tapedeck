@@ -36,6 +36,12 @@ It needs no Google account, no Spotify account and no API keys. It reads only pu
 
 ![Searching for an artist in the tapedeck web UI, with play and download buttons on each song](docs/screenshots/search.jpg)
 
+## Mac app
+
+**[Download Tapedeck for Mac](https://github.com/codeclawd/tapedeck/releases/latest/download/Tapedeck.dmg)** (macOS 13 or newer, Apple silicon and Intel).
+
+Open the DMG and drag Tapedeck to Applications. The first launch sets up the server for you, with no Terminal: it asks you to create a username and password, then shows the address your phone can open on the same Wi-Fi. The app is not signed by Apple yet, so macOS blocks the first launch. Open System Settings → Privacy & Security and click **Open Anyway**.
+
 ## Quick start
 
 You need Python 3.11 or newer, [uv](https://docs.astral.sh/uv/), and [Deno](https://deno.com/) or Node.js 22+. yt-dlp uses one of them to solve YouTube's JavaScript challenge.
