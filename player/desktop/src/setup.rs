@@ -41,6 +41,7 @@ const PASSWORD_AGAIN: &str = "Password again";
 const CREATE: &str = "Create Account";
 const CREATING: &str = "Creating…";
 const NO_USERNAME: &str = "Pick a username.";
+const NO_PASSWORD: &str = "Pick a password.";
 const MISMATCH: &str = "The two passwords don't match.";
 const READY: &str = "Tapedeck is ready.";
 const PHONES: &str = "Phones on this Wi-Fi can open";
@@ -125,6 +126,9 @@ impl AccountForm {
         let user = self.username.trim().to_lowercase();
         if user.is_empty() {
             return Err(NO_USERNAME);
+        }
+        if self.password.is_empty() {
+            return Err(NO_PASSWORD);
         }
         if self.password != self.again {
             return Err(MISMATCH);
@@ -496,8 +500,9 @@ impl Setup {
                 Task::none()
             }
             Msg::LoginChecked(Err(f)) => {
-                self.fault = Some(f);
-                Task::none()
+                // The owner token still works: sign in and ask for the account on a later launch.
+                eprintln!("setup: couldn't check the owner login: {f:?}");
+                self.finish(app)
             }
             Msg::AccountField(field, v) => {
                 if let Stage::Account(form) = &mut self.stage {
@@ -974,6 +979,7 @@ mod tests {
     fn account_form_needs_a_username_and_the_same_password_twice() {
         let form = |u: &str, p: &str, a: &str| AccountForm { username: u.into(), password: p.into(), again: a.into(), ..Default::default() };
         assert_eq!(form("  ", "secret1", "secret1").check(), Err(NO_USERNAME));
+        assert_eq!(form("ak", "", "").check(), Err(NO_PASSWORD));
         assert_eq!(form("ak", "secret1", "secret2").check(), Err(MISMATCH));
         assert_eq!(form(" AK ", "secret1", "secret1").check(), Ok(("ak".to_owned(), "secret1".to_owned())));
     }

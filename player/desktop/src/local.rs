@@ -423,10 +423,17 @@ pub fn init_tokens(p: &Paths) -> Result<(), LocalError> {
 /// Loads the env file the app wrote (it may move the data folder), then runs `body` with the server's Store.
 const STORE_PRELUDE: &str = "import sys\nfrom pathlib import Path\nfrom tapedeck import config\nconfig.load_env_file(Path(sys.argv[1]))\nfrom tapedeck.store import Store\n";
 
+/// Python for the two login helpers: the launchd server reads only the env file, so these must too.
+fn store_python(p: &Paths) -> Command {
+    let mut c = python(&p.runtime);
+    c.env_remove("TAPEDECK_DATA").env_remove("TAPEDECK_LIBRARY");
+    c
+}
+
 /// The owner's sign-in username, or `None` while the owner has no username and password yet.
 pub fn owner_login(p: &Paths) -> Result<Option<String>, LocalError> {
     let code = format!("{STORE_PRELUDE}print(Store().login_for('owner') or '')");
-    let out = python(&p.runtime).args(["-I", "-c", &code]).arg(&p.env).output()?;
+    let out = store_python(p).args(["-I", "-c", &code]).arg(&p.env).output()?;
     if !out.status.success() {
         return Err(LocalError::Tokens(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
     }
@@ -442,7 +449,7 @@ pub fn set_owner_login(p: &Paths, username: &str, password: &str) -> Result<(), 
     let code = format!(
         "{STORE_PRELUDE}try:\n    Store().set_login('owner', sys.argv[2], sys.stdin.readline().rstrip('\\n'))\nexcept ValueError as e:\n    sys.exit(str(e))"
     );
-    let mut child = python(&p.runtime)
+    let mut child = store_python(p)
         .args(["-I", "-c", &code])
         .arg(&p.env)
         .arg(username)
@@ -452,7 +459,8 @@ pub fn set_owner_login(p: &Paths, username: &str, password: &str) -> Result<(), 
         .spawn()
         .map_err(|e| e.to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(format!("{password}\n").as_bytes()).map_err(|e| e.to_string())?;
+        // A Python that died on start-up closes stdin early; its stderr below says why, not "Broken pipe".
+        let _ = stdin.write_all(format!("{password}\n").as_bytes());
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if out.status.success() {
