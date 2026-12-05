@@ -236,7 +236,13 @@ impl App {
             w::t(if cur.is_some() { w::fmt_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
         ];
         let transport = row![
-            self.tour_at(Stop::Lyrics, Side::Above, w::icon_button(icon::MIC, th::ICON, th::TEXT_2, Some(Message::Go(Route::NowPlaying)))),
+            // The play button stands (PLAY_COLUMN - ICON_BUTTON) / 2 above the mic, so the bubble clears it.
+            self.tour_at_gap(
+                Stop::Lyrics,
+                Side::Above,
+                (th::PLAY_COLUMN - th::ICON_BUTTON) / 2.0,
+                w::icon_button(icon::MIC, th::ICON, th::TEXT_2, Some(Message::Go(Route::NowPlaying))),
+            ),
             Space::new().width(Length::Fill),
             w::icon_button(icon::SKIP_BACK, th::ICON_TRANSPORT, th::TEXT, Some(Message::Prev)),
             Space::new().width(Length::Fill),
@@ -366,7 +372,21 @@ impl App {
             .width(th::LINE_W)
             .height(th::NAV_DIVIDER_H)
             .style(|_| container::Style { background: Some(th::LINE_2.into()), ..Default::default() });
-        let search = button(
+        let search = if self.search_is_compact() {
+            // Too narrow for the full field: a round search button the size of the account button, so the
+            // account button stays on screen.
+            button(container(w::ico(icon::SEARCH, th::ICON_SEARCH, th::TEXT_2)).center(th::SEARCH_H - 2.0 * th::LINE_W))
+                .padding(0)
+                .width(th::SEARCH_H)
+                .height(th::SEARCH_H)
+                .style(|_, status| button::Style {
+                    background: Some(if matches!(status, button::Status::Hovered) { th::FILL_2 } else { th::FILL_1 }.into()),
+                    border: th::border(th::LINE, th::R_PILL),
+                    ..Default::default()
+                })
+                .on_press(Message::CommandPalette(true))
+        } else {
+            button(
             row![
                 w::ico(icon::SEARCH, th::ICON_SEARCH, th::TEXT_3),
                 w::t("Search or paste a link", th::BODY_SM, th::TEXT_3).width(Length::Fill),
@@ -384,7 +404,8 @@ impl App {
             border: th::border(th::LINE, th::R_PILL),
             ..Default::default()
         })
-        .on_press(Message::CommandPalette(true));
+        .on_press(Message::CommandPalette(true))
+        };
         let who = button(container(w::ico(icon::USER, th::ICON_ACCOUNT, th::TEXT_2)).center(th::SEARCH_H - 2.0 * th::LINE_W))
             .padding(0)
             .width(th::SEARCH_H)

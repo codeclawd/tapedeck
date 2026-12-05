@@ -803,6 +803,33 @@ impl App {
         self.quick_cols = fr_columns(min, grid);
     }
 
+    /// Width the top bar needs: history arrows, the seven tabs, the divider, search (full field or the round
+    /// button), the account button, row spacing and padding. Mirrors `view::top_bar`.
+    pub(crate) fn top_bar_need(&self, compact_search: bool) -> f32 {
+        use crate::widgets::text_width;
+        const TABS: [&str; 7] = ["Discover", "Library", "Likes", "History", "Activity", "Privacy", "System"];
+        let tabs: f32 = TABS.iter().map(|l| text_width(l, th::BUTTON).ceil() + 2.0 * th::NAV_PILL_PAD).sum();
+        // Room for the Activity count badge, which comes and goes.
+        let badge = th::HINT_GAP + 2.0 * th::BADGE_PAD + text_width("99", th::BADGE).ceil();
+        let search = if compact_search { th::SEARCH_H } else { th::SEARCH_W };
+        2.0 * th::S14
+            + 2.0 * th::ICON_BUTTON
+            + th::S6
+            + tabs
+            + badge
+            + th::LINE_W
+            + 2.0 * th::S8
+            + search
+            + th::S8
+            + th::SEARCH_H
+            + 13.0 * th::S4
+    }
+
+    /// The search field shrinks to a round button when the full field would push the account button off the bar.
+    pub(crate) fn search_is_compact(&self) -> bool {
+        self.top_bar_need(false) > self.panel_width()
+    }
+
     /// Width of the content panel (the window less the column and insets).
     pub(crate) fn panel_width(&self) -> f32 {
         self.window.width - 2.0 * th::WINDOW_INSET - if self.column_shown() { th::COLUMN_W - th::WINDOW_INSET } else { 0.0 }
@@ -3351,6 +3378,28 @@ mod tests {
         let _ = app.update(Message::Go(Route::Library));
         let _ = app.update(Message::CommandPalette(true));
         let _ = app.view();
+    }
+
+    #[test]
+    fn top_bar_keeps_the_account_button_on_screen_at_every_width() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(Ok(feed())));
+        let mut compact_seen = false;
+        for w in (900..=1600).step_by(25) {
+            let _ = app.update(Message::Resized(Size::new(w as f32, 900.0)));
+            let compact = app.search_is_compact();
+            compact_seen |= compact;
+            assert!(
+                app.top_bar_need(compact) <= app.panel_width(),
+                "width {w}: top bar needs {} but the panel is {}",
+                app.top_bar_need(compact),
+                app.panel_width()
+            );
+            let _ = app.view();
+        }
+        assert!(compact_seen, "the narrow end of the range should use the round search button");
+        let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
+        assert!(!app.search_is_compact(), "the default 1440 window keeps the full search field");
     }
 
     #[test]

@@ -38,8 +38,13 @@ impl App {
 
     /// `el` with the tour bubble pinned to it when the tour is at `stop` (wide layout only).
     pub(crate) fn tour_at<'a>(&'a self, stop: Stop, side: Side, el: El<'a>) -> El<'a> {
+        self.tour_at_gap(stop, side, 0.0, el)
+    }
+
+    /// As `tour_at`, with `extra` more space between the control and the bubble (for a control beside a taller one).
+    pub(crate) fn tour_at_gap<'a>(&'a self, stop: Stop, side: Side, extra: f32, el: El<'a>) -> El<'a> {
         match self.tour_stop() {
-            Some((i, s, title, body)) if s == stop && !self.narrow() => coach(el, bubble(i, title, body), side, GAP).into(),
+            Some((i, s, title, body)) if s == stop && !self.narrow() => coach(el, bubble(i, title, body), side, GAP + extra).into(),
             _ => el,
         }
     }
