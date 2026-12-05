@@ -15,7 +15,9 @@ A self-hosted music backend for YouTube Music and Spotify, with a Mac app, a web
 [![Navidrome](https://img.shields.io/badge/works%20with-Navidrome-0084FF)](https://www.navidrome.org/)
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-![The tapedeck Mac app on its Discover page, with a song playing](docs/screenshots/mac-discover.jpg)
+[![A 15-second film of the tapedeck Mac app: setup, Discover, search and the phone layout](docs/screenshots/film.webp)](https://github.com/codeclawd/tapedeck/releases/download/v0.1.0/tapedeck-film.mp4)
+
+<sub>Click for the version with sound.</sub>
 
 </div>
 
@@ -30,6 +32,8 @@ It needs no Google account, no Spotify account and no API keys. It reads only pu
 Open the DMG and drag Tapedeck to Applications. The first launch sets up the server for you, with no Terminal. It asks you to create a username and password, then shows the address your phone can open on the same Wi-Fi. A short tour points out Search, Discover, Library, your account and Lyrics.
 
 The app is not signed by Apple yet, so macOS blocks the first launch. Open System Settings → Privacy & Security and click **Open Anyway**.
+
+![The tapedeck Mac app on its Discover page, with a song playing](docs/screenshots/mac-discover.jpg)
 
 ## Features
 
