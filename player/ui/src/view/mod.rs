@@ -16,8 +16,11 @@ mod queue;
 mod search;
 mod settings;
 mod system;
+pub(crate) mod tour;
 
 use crate::app::{App, Hover, Load, Message, Route};
+use crate::coach::Side;
+use tour::Stop;
 use crate::covers::{PX_LARGE, PX_SMALL};
 use crate::theme::{self as th, icon, motion};
 use crate::widgets::{self as w, Cap, Pill};
@@ -35,7 +38,10 @@ impl App {
             Route::Login => self.login_view(),
             Route::NowPlaying if self.narrow() => self.now_playing_390(),
             Route::NowPlaying => self.now_playing_view(),
-            _ if self.narrow() => self.shell_390(),
+            _ if self.narrow() => match self.tour_card() {
+                Some(card) => stack![self.shell_390(), card].into(),
+                None => self.shell_390(),
+            },
             _ => self.shell(),
         };
         container(body)
@@ -230,7 +236,7 @@ impl App {
             w::t(if cur.is_some() { w::fmt_time(dur) } else { String::new() }, th::NUM, th::TEXT_2),
         ];
         let transport = row![
-            w::icon_button(icon::MIC, th::ICON, th::TEXT_2, Some(Message::Go(Route::NowPlaying))),
+            self.tour_at(Stop::Lyrics, Side::Above, w::icon_button(icon::MIC, th::ICON, th::TEXT_2, Some(Message::Go(Route::NowPlaying)))),
             Space::new().width(Length::Fill),
             w::icon_button(icon::SKIP_BACK, th::ICON_TRANSPORT, th::TEXT, Some(Message::Prev)),
             Space::new().width(Length::Fill),
@@ -388,8 +394,8 @@ impl App {
         row![
             hist,
             Space::new().width(th::S6),
-            nav("Discover", Some(Route::Discover)),
-            nav("Library", Some(Route::Library)),
+            self.tour_at(Stop::Discover, Side::Below, nav("Discover", Some(Route::Discover))),
+            self.tour_at(Stop::Library, Side::Below, nav("Library", Some(Route::Library))),
             nav("Likes", Some(Route::Likes)),
             nav("History", Some(Route::History)),
             container(divider).padding([0.0, th::S8]),
@@ -397,9 +403,9 @@ impl App {
             nav("Privacy", Some(Route::Privacy)),
             nav("System", Some(Route::System)),
             Space::new().width(Length::Fill),
-            search,
+            self.tour_at(Stop::Search, Side::Below, search.into()),
             Space::new().width(th::S8),
-            who,
+            self.tour_at(Stop::Account, Side::Below, who.into()),
         ]
         .spacing(th::S4)
         .align_y(iced::Center)
@@ -446,7 +452,7 @@ impl App {
         };
         let end = row![
             heart,
-            w::icon_button(icon::MIC, th::ICON, th::TEXT_2, Some(Message::Go(Route::NowPlaying))),
+            self.tour_at(Stop::Lyrics, Side::Above, w::icon_button(icon::MIC, th::ICON, th::TEXT_2, Some(Message::Go(Route::NowPlaying)))),
             w::icon_button(icon::QUEUE, th::ICON, th::TEXT_2, Some(Message::Go(Route::Queue))),
             self.volume_button(th::ICON),
             w::icon_button(icon::SIDEBAR, th::ICON, th::TEXT_2, Some(Message::ToggleColumn)),

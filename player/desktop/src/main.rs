@@ -16,6 +16,7 @@
 //!   TAPEDECK_SCROLL_BENCH=1         auto-scroll the page for 5 s and print frame times, then quit (Discover, or a
 //!                                   list page with TAPEDECK_ROUTE, e.g. library: up to 500 rows)
 //!   TAPEDECK_BENCH_AFTER=<seconds>  wait before the bench starts (default 4)
+//!   TAPEDECK_TOUR=<n>               show the first-run tour at stop n (1-5)
 //!   TAPEDECK_HIDE_COLUMN=1         start with the Now Playing column hidden (as ⌘\ does), so the capsule shows
 //!   TAPEDECK_PERF=1                 print the time from opening the command pane to its first presented frame, by stage,
 //!                                   and how long each track change holds the UI thread
@@ -236,6 +237,12 @@ fn boot() -> (Desktop, Task<Msg>) {
     }
     if env("TAPEDECK_HIDE_COLUMN").is_some() {
         tasks.push(app.update(Message::ToggleColumn).map(Msg::App));
+    }
+    if let Some(n) = env("TAPEDECK_TOUR").and_then(|s| s.parse::<usize>().ok()) {
+        tasks.push(app.update(Message::TourStart).map(Msg::App));
+        for _ in 1..n {
+            tasks.push(app.update(Message::TourNext).map(Msg::App));
+        }
     }
     if let Some(secs) = env("TAPEDECK_PANE_AFTER").and_then(|s| s.parse::<f64>().ok()) {
         tasks.push(after(secs, Msg::App(Message::CommandPalette(true))));

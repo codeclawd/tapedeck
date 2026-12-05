@@ -238,6 +238,10 @@ fn show_in_finder(log: &Path) {
     let _ = c.spawn();
 }
 
+fn tour_marker(p: &Paths) -> PathBuf {
+    p.support.join("tour-shown")
+}
+
 /// Steps before the server starts: folder, port, env file, mode, runtime install or upgrade.
 fn prepare(p: Paths, home: PathBuf, library: Option<PathBuf>, res: Option<PathBuf>) -> Result<Prepared, Fault> {
     let fail = |e: LocalError| Fault::Failed(e.to_string());
@@ -535,6 +539,8 @@ impl Setup {
             }
             Msg::AccountSaved(Ok(user)) => {
                 self.username = Some(user);
+                // An install from before accounts gets the ready card (phone address and login) and the tour too.
+                self.first_run = true;
                 self.finish(app)
             }
             Msg::AccountSaved(Err(e)) => {
@@ -577,7 +583,12 @@ impl Setup {
             }
             Msg::DismissReady => {
                 self.ready = false;
-                Task::none()
+                // The tour runs once per Mac: the marker is written when it starts.
+                let marker = tour_marker(&self.p);
+                if marker.exists() || std::fs::write(&marker, "").is_err() {
+                    return Task::none();
+                }
+                app.update(AppMsg::TourStart).map(Msg::App)
             }
             Msg::Poll => {
                 if self.polling || self.dev {

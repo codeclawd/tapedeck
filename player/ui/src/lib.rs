@@ -3,6 +3,7 @@
 //! and a [`SessionStore`](app::SessionStore).
 
 pub mod app;
+mod coach;
 pub mod covers;
 mod palette;
 pub mod theme;

@@ -143,6 +143,10 @@ pub enum Message {
     SignOut,
     /// Open or close the account menu (top-bar button).
     AccountMenu(bool),
+    /// The first-run tour: start at the first stop, go to the next one, or end (Skip / Done).
+    TourStart,
+    TourNext,
+    TourEnd,
     WhoAmILoaded(Result<WhoAmI, String>),
     // Navigation and data
     Go(Route),
@@ -452,6 +456,8 @@ pub struct App {
     pub(crate) column_hidden: bool,
     pub(crate) hover: Option<Hover>,
     pub(crate) np_tab: NpTab,
+    /// The tour stop on screen (`crate::view::tour::STOPS`), or `None` when no tour runs.
+    pub(crate) tour: Option<usize>,
     pub(crate) queue_focus: Option<usize>,
     pub(crate) drag: Option<Drag>,
     /// Like state changed in this session (video id → liked), over what the server sent.
@@ -597,6 +603,7 @@ impl App {
             column_hidden: false,
             hover: None,
             np_tab: NpTab::Lyrics,
+            tour: None,
             queue_focus: None,
             drag: None,
             liked: HashMap::new(),
@@ -1351,6 +1358,19 @@ impl App {
                 Ok(t) => self.update(Message::PlayList(vec![t], 0)),
                 Err(e) => self.toast(format!("Can't open that link: {e}")),
             },
+            Message::TourStart => {
+                self.tour = Some(0);
+                self.account = None;
+                Task::none()
+            }
+            Message::TourNext => {
+                self.tour = self.tour.map(|i| i + 1).filter(|&i| i < crate::view::tour::STOPS.len());
+                Task::none()
+            }
+            Message::TourEnd => {
+                self.tour = None;
+                Task::none()
+            }
             Message::AccountMenu(open) => {
                 if !open {
                     self.account = None;
@@ -3330,6 +3350,27 @@ mod tests {
         let _ = app.view();
         let _ = app.update(Message::Go(Route::Library));
         let _ = app.update(Message::CommandPalette(true));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn tour_walks_five_stops_and_skip_ends_it() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(Ok(feed())));
+        let _ = app.update(Message::TourStart);
+        for i in 0..crate::view::tour::STOPS.len() {
+            assert_eq!(app.tour, Some(i));
+            let _ = app.view();
+            let _ = app.update(Message::TourNext);
+        }
+        assert_eq!(app.tour, None, "Next on the last stop ends the tour");
+        let _ = app.update(Message::TourStart);
+        let _ = app.update(Message::TourEnd);
+        assert_eq!(app.tour, None);
+        // The narrow layout shows the stop as a card.
+        let _ = app.update(Message::Resized(Size::new(390.0, 844.0)));
+        let _ = app.update(Message::TourStart);
+        assert!(app.tour_card().is_some());
         let _ = app.view();
     }
 
