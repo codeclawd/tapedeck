@@ -3,7 +3,7 @@
 //! done this sends it `Message::LoginDone` with the local owner token.
 use crate::local::{self, LocalError, Mode, Paths, PortState};
 use crate::menu;
-use iced::widget::{Space, button, column, container, row, stack, text};
+use iced::widget::{Space, button, column, container, row, stack, text, text_input};
 use iced::{Background, Color, Element, Length, Padding, Subscription, Task};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,6 +33,15 @@ const LOG_LINE: &str = "Log: ~/Library/Logs/Tapedeck/server.log";
 const TRY_AGAIN: &str = "Try Again";
 const RESTART_SERVER: &str = "Restart Server";
 const SHOW_LOG: &str = "Show Log";
+const ACCOUNT_TITLE: &str = "Create your account";
+const ACCOUNT_SUB: &str = "You'll use this username and password to sign in to Tapedeck from your phone or another computer.";
+const USERNAME: &str = "Username";
+const PASSWORD: &str = "Password";
+const PASSWORD_AGAIN: &str = "Password again";
+const CREATE: &str = "Create Account";
+const CREATING: &str = "Creating…";
+const NO_USERNAME: &str = "Pick a username.";
+const MISMATCH: &str = "The two passwords don't match.";
 const READY: &str = "Tapedeck is ready.";
 const PHONES: &str = "Phones on this Wi-Fi can open";
 const NO_LAN: &str = "Join a Wi-Fi network to use Tapedeck from your phone too.";
@@ -79,6 +88,11 @@ pub enum Msg {
     TryAgain,
     RestartServer,
     Restarted(Result<(), Fault>),
+    /// The owner's username (`None`: setup asks for one before signing in).
+    LoginChecked(Result<Option<String>, Fault>),
+    AccountField(Field, String),
+    CreateAccount,
+    AccountSaved(Result<String, String>),
     ShowLog,
     DismissFault,
     DismissReady,
@@ -86,6 +100,37 @@ pub enum Msg {
     Polled { healthy: Option<bool>, online: bool, disabled: bool, lan: Option<String> },
     MenuTick,
     Removed(Result<(), String>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Field {
+    Username,
+    Password,
+    Again,
+}
+
+/// "Create your account": the owner's username and password, saved with the server's own rules.
+#[derive(Debug, Clone, Default)]
+struct AccountForm {
+    username: String,
+    password: String,
+    again: String,
+    error: Option<String>,
+    saving: bool,
+}
+
+impl AccountForm {
+    /// The form's own checks before the server's: a username, and the same password twice.
+    fn check(&self) -> Result<(String, String), &'static str> {
+        let user = self.username.trim().to_lowercase();
+        if user.is_empty() {
+            return Err(NO_USERNAME);
+        }
+        if self.password != self.again {
+            return Err(MISMATCH);
+        }
+        Ok((user, self.password.clone()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +147,7 @@ enum Stage {
     Off,
     Choose(Choice),
     Working(Step),
+    Account(AccountForm),
 }
 
 pub struct Setup {
@@ -124,6 +170,10 @@ pub struct Setup {
     menu_tried: bool,
     /// The Intel Mac security note, when this Mac runs (or is about to unpack) the x86_64 runtime.
     intel_note: Option<&'static str>,
+    /// The runtime upgrade failed (F8); shown once setup has signed in.
+    upgrade_failed: bool,
+    /// The owner's username, shown on the ready card next to the phone address.
+    username: Option<String>,
 }
 
 /// Run blocking work (launchctl, tar, sockets) on its own thread, never on the UI thread.
@@ -301,6 +351,8 @@ impl Setup {
             menu: None,
             menu_tried: false,
             intel_note: None,
+            upgrade_failed: false,
+            username: None,
         };
         s.refresh_intel_note();
         if dev {
@@ -335,6 +387,15 @@ impl Setup {
         self.fault = None;
         let (p, home, lib) = (self.p.clone(), self.home.clone(), self.library.clone());
         blocking(move || prepare(p, home, lib, bundle_resources())).map(|r| Msg::Prepared(r.unwrap_or_else(|| Err(internal()))))
+    }
+
+    /// Signs in, then shows the F8 notice if the runtime upgrade failed.
+    fn finish(&mut self, app: &mut App) -> Task<Msg> {
+        let t = self.sign_in(app);
+        if self.upgrade_failed {
+            self.fault = Some(Fault::UpgradeFailed);
+        }
+        t
     }
 
     fn sign_in(&mut self, app: &mut App) -> Task<Msg> {
@@ -417,11 +478,66 @@ impl Setup {
             }
             Msg::Started(Ok(prep)) => {
                 self.refresh_intel_note();
-                let t = self.sign_in(app);
-                if prep.upgrade_failed {
-                    self.fault = Some(Fault::UpgradeFailed);
+                self.upgrade_failed = prep.upgrade_failed;
+                if prep.reused {
+                    // F4: a hand-made server set up from the command line; its owner manages logins there.
+                    return self.finish(app);
                 }
-                t
+                let p = self.p.clone();
+                blocking(move || local::owner_login(&p).map_err(|e| Fault::Failed(e.to_string())))
+                    .map(|r| Msg::LoginChecked(r.unwrap_or_else(|| Err(internal()))))
+            }
+            Msg::LoginChecked(Ok(Some(user))) => {
+                self.username = Some(user);
+                self.finish(app)
+            }
+            Msg::LoginChecked(Ok(None)) => {
+                self.stage = Stage::Account(AccountForm::default());
+                Task::none()
+            }
+            Msg::LoginChecked(Err(f)) => {
+                self.fault = Some(f);
+                Task::none()
+            }
+            Msg::AccountField(field, v) => {
+                if let Stage::Account(form) = &mut self.stage {
+                    match field {
+                        Field::Username => form.username = v,
+                        Field::Password => form.password = v,
+                        Field::Again => form.again = v,
+                    }
+                    form.error = None;
+                }
+                Task::none()
+            }
+            Msg::CreateAccount => {
+                let Stage::Account(form) = &mut self.stage else { return Task::none() };
+                if form.saving {
+                    return Task::none();
+                }
+                let (user, pass) = match form.check() {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        form.error = Some(e.to_owned());
+                        return Task::none();
+                    }
+                };
+                form.saving = true;
+                form.error = None;
+                let p = self.p.clone();
+                blocking(move || local::set_owner_login(&p, &user, &pass).map(|()| user))
+                    .map(|r| Msg::AccountSaved(r.unwrap_or_else(|| Err("Tapedeck couldn't save the account".into()))))
+            }
+            Msg::AccountSaved(Ok(user)) => {
+                self.username = Some(user);
+                self.finish(app)
+            }
+            Msg::AccountSaved(Err(e)) => {
+                if let Stage::Account(form) = &mut self.stage {
+                    form.saving = false;
+                    form.error = Some(e);
+                }
+                Task::none()
             }
             Msg::TryAgain => self.run(),
             Msg::RestartServer => {
@@ -632,6 +748,18 @@ fn option<'a>(selected: bool, title: &'a str, sub: &'a str, extra: Option<El<'a>
         .into()
 }
 
+fn field_style(_: &iced::Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    text_input::Style {
+        background: Background::Color(th::FILL_1),
+        border: th::border(if focused { th::TEXT } else { th::LINE_2 }, th::R_FIELD),
+        icon: th::TEXT_3,
+        placeholder: th::TEXT_3,
+        value: th::TEXT,
+        selection: th::SELECTION,
+    }
+}
+
 fn dot(c: Color) -> container::Style {
     container::Style { background: Some(c.into()), border: th::radius(4.0), ..Default::default() }
 }
@@ -746,9 +874,38 @@ impl Setup {
         card(body, 520.0)
     }
 
+    fn account_view<'a>(&'a self, f: &'a AccountForm) -> El<'a> {
+        let field = |placeholder: &'a str, value: &'a str, which: Field, secure: bool| -> El<'a> {
+            let mut input = text_input(placeholder, value)
+                .padding([th::FIELD_PAD_Y, th::S12])
+                .size(th::BODY.size)
+                .secure(secure)
+                .on_submit(Msg::CreateAccount)
+                .style(field_style);
+            if !f.saving {
+                input = input.on_input(move |s| Msg::AccountField(which, s));
+            }
+            column![t(placeholder, th::SECONDARY, th::TEXT_2), input].spacing(th::S6).into()
+        };
+        let button = if f.saving { pill(CREATING, true, Msg::CreateAccount) } else { pill(CREATE, true, Msg::CreateAccount) };
+        let body = column![
+            row![ico(th::icon::VINYL, 26.0, th::ACCENT), t(TITLE, th::PAGE_TITLE, th::TEXT)].spacing(th::S12),
+            column![t(ACCOUNT_TITLE, th::TITLE, th::TEXT), t(ACCOUNT_SUB, th::SECONDARY, th::TEXT_2)].spacing(th::S4),
+            field(USERNAME, &f.username, Field::Username, false),
+            field(PASSWORD, &f.password, Field::Password, true),
+            field(PASSWORD_AGAIN, &f.again, Field::Again, true),
+        ]
+        .push(f.error.as_deref().map(|e| t(e, th::SECONDARY, th::DANGER)))
+        .push(container(button).align_right(Length::Fill))
+        .push(self.fault.as_ref().map(|fault| fault_body(fault, true)))
+        .spacing(th::S16);
+        card(body, 520.0)
+    }
+
     fn ready_card(&self) -> El<'_> {
         let lan: El<'_> = match &self.lan {
             Some(a) => column![t(PHONES, th::SECONDARY, th::TEXT_2), t(a.as_str(), th::TITLE, th::ACCENT).font(th::MONO)]
+                .push(self.username.as_deref().map(|u| t(format!("and sign in as {u}"), th::SECONDARY, th::TEXT_2)))
                 .spacing(th::S2)
                 .into(),
             None => t(NO_LAN, th::SECONDARY, th::TEXT_2).into(),
@@ -775,6 +932,7 @@ pub fn frame<'a, M: 'a>(s: &'a Setup, player: Element<'a, M>, wrap: fn(Msg) -> M
         Stage::Off => None,
         Stage::Choose(c) => Some(backdrop(s.choose_view(c))),
         Stage::Working(step) => Some(backdrop(s.working_view(*step))),
+        Stage::Account(form) => Some(backdrop(s.account_view(form))),
     };
     let mut layers = match screen {
         Some(sc) => stack![sc.map(wrap)],
@@ -810,6 +968,14 @@ mod tests {
         assert!(protected(home, Path::new("/Volumes/USB/music")));
         assert!(!protected(home, &home.join("Music/Tapedeck")));
         assert!(!protected(home, &home.join("Tapedeck Music")));
+    }
+
+    #[test]
+    fn account_form_needs_a_username_and_the_same_password_twice() {
+        let form = |u: &str, p: &str, a: &str| AccountForm { username: u.into(), password: p.into(), again: a.into(), ..Default::default() };
+        assert_eq!(form("  ", "secret1", "secret1").check(), Err(NO_USERNAME));
+        assert_eq!(form("ak", "secret1", "secret2").check(), Err(MISMATCH));
+        assert_eq!(form(" AK ", "secret1", "secret1").check(), Ok(("ak".to_owned(), "secret1".to_owned())));
     }
 
 }
