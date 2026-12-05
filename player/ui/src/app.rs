@@ -143,6 +143,10 @@ pub enum Message {
     SignOut,
     /// Open or close the account menu (top-bar button).
     AccountMenu(bool),
+    /// The first-run tour: start at the first stop, go to the next one, or end (Skip / Done).
+    TourStart,
+    TourNext,
+    TourEnd,
     WhoAmILoaded(Result<WhoAmI, String>),
     // Navigation and data
     Go(Route),
@@ -452,6 +456,8 @@ pub struct App {
     pub(crate) column_hidden: bool,
     pub(crate) hover: Option<Hover>,
     pub(crate) np_tab: NpTab,
+    /// The tour stop on screen (`crate::view::tour::STOPS`), or `None` when no tour runs.
+    pub(crate) tour: Option<usize>,
     pub(crate) queue_focus: Option<usize>,
     pub(crate) drag: Option<Drag>,
     /// Like state changed in this session (video id → liked), over what the server sent.
@@ -597,6 +603,7 @@ impl App {
             column_hidden: false,
             hover: None,
             np_tab: NpTab::Lyrics,
+            tour: None,
             queue_focus: None,
             drag: None,
             liked: HashMap::new(),
@@ -673,8 +680,9 @@ impl App {
     }
 
     /// The 390 layout (a phone browser): header, pill row, page and a small capsule.
+    /// The phone layout: a narrow window, or one where even the round search button can't fit the top bar.
     pub(crate) fn narrow(&self) -> bool {
-        self.window.width < th::NARROW_BELOW
+        self.window.width < th::NARROW_BELOW || self.top_bar_need(true) > self.panel_width()
     }
 
     /// The Now Playing column shows at 1100 px and up unless the user hid it (⌘\).
@@ -794,6 +802,36 @@ impl App {
         }
         let grid = self.panel_width() - (th::PANEL_INSET_L - th::S8) - th::PANEL_INSET_R - 2.0 * th::S14;
         self.quick_cols = fr_columns(min, grid);
+    }
+
+    /// Width the top bar needs: history arrows, the seven tabs, the divider, search (full field or the round
+    /// button), the account button, row spacing and padding. Mirrors `view::top_bar`.
+    pub(crate) fn top_bar_need(&self, compact_search: bool) -> f32 {
+        // The tab labels never change, so they are measured once (this runs on every frame).
+        static TEXT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let text = *TEXT.get_or_init(|| {
+            use crate::widgets::text_width;
+            const TABS: [&str; 7] = ["Discover", "Library", "Likes", "History", "Activity", "Privacy", "System"];
+            let tabs: f32 = TABS.iter().map(|l| text_width(l, th::BUTTON).ceil() + 2.0 * th::NAV_PILL_PAD).sum();
+            // Room for the Activity count badge, which comes and goes.
+            tabs + th::HINT_GAP + 2.0 * th::BADGE_PAD + text_width("99", th::BADGE).ceil()
+        });
+        let search = if compact_search { th::SEARCH_H } else { th::SEARCH_W };
+        2.0 * th::S14
+            + 2.0 * th::ICON_BUTTON
+            + th::S6
+            + text
+            + th::LINE_W
+            + 2.0 * th::S8
+            + search
+            + th::S8
+            + th::SEARCH_H
+            + 13.0 * th::S4
+    }
+
+    /// The search field shrinks to a round button when the full field would push the account button off the bar.
+    pub(crate) fn search_is_compact(&self) -> bool {
+        self.top_bar_need(false) > self.panel_width()
     }
 
     /// Width of the content panel (the window less the column and insets).
@@ -1351,6 +1389,19 @@ impl App {
                 Ok(t) => self.update(Message::PlayList(vec![t], 0)),
                 Err(e) => self.toast(format!("Can't open that link: {e}")),
             },
+            Message::TourStart => {
+                self.tour = Some(0);
+                self.account = None;
+                Task::none()
+            }
+            Message::TourNext => {
+                self.tour = self.tour.map(|i| i + 1).filter(|&i| i < crate::view::tour::STOPS.len());
+                Task::none()
+            }
+            Message::TourEnd => {
+                self.tour = None;
+                Task::none()
+            }
             Message::AccountMenu(open) => {
                 if !open {
                     self.account = None;
@@ -3330,6 +3381,58 @@ mod tests {
         let _ = app.view();
         let _ = app.update(Message::Go(Route::Library));
         let _ = app.update(Message::CommandPalette(true));
+        let _ = app.view();
+    }
+
+    #[test]
+    fn top_bar_keeps_the_account_button_on_screen_at_every_width() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(Ok(feed())));
+        let mut compact_seen = false;
+        let mut phone_seen = false;
+        for w in (600..=1600).step_by(25) {
+            let _ = app.update(Message::Resized(Size::new(w as f32, 900.0)));
+            let _ = app.view();
+            if app.narrow() {
+                // The phone layout has no top bar; it should only take over where the bar can't fit.
+                phone_seen = true;
+                assert!(app.top_bar_need(true) > app.panel_width() || (w as f32) < th::NARROW_BELOW, "width {w}: phone layout where the bar fits");
+                continue;
+            }
+            let compact = app.search_is_compact();
+            compact_seen |= compact;
+            assert!(
+                app.top_bar_need(compact) <= app.panel_width(),
+                "width {w}: top bar needs {} but the panel is {}",
+                app.top_bar_need(compact),
+                app.panel_width()
+            );
+            let _ = app.view();
+        }
+        assert!(compact_seen, "a mid width should use the round search button");
+        assert!(phone_seen, "the narrow end of the range should use the phone layout");
+        let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
+        assert!(!app.search_is_compact(), "the default 1440 window keeps the full search field");
+    }
+
+    #[test]
+    fn tour_walks_five_stops_and_skip_ends_it() {
+        let (mut app, _) = test_app();
+        let _ = app.update(Message::FeedLoaded(Ok(feed())));
+        let _ = app.update(Message::TourStart);
+        for i in 0..crate::view::tour::STOPS.len() {
+            assert_eq!(app.tour, Some(i));
+            let _ = app.view();
+            let _ = app.update(Message::TourNext);
+        }
+        assert_eq!(app.tour, None, "Next on the last stop ends the tour");
+        let _ = app.update(Message::TourStart);
+        let _ = app.update(Message::TourEnd);
+        assert_eq!(app.tour, None);
+        // The narrow layout shows the stop as a card.
+        let _ = app.update(Message::Resized(Size::new(390.0, 844.0)));
+        let _ = app.update(Message::TourStart);
+        assert!(app.tour_card().is_some());
         let _ = app.view();
     }
 

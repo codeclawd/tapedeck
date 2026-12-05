@@ -420,6 +420,61 @@ pub fn init_tokens(p: &Paths) -> Result<(), LocalError> {
     Ok(())
 }
 
+/// Loads the env file the app wrote (it may move the data folder), then runs `body` with the server's Store.
+const STORE_PRELUDE: &str = "import sys\nfrom pathlib import Path\nfrom tapedeck import config\nconfig.load_env_file(Path(sys.argv[1]))\nfrom tapedeck.store import Store\n";
+
+/// Python for the two login helpers: the launchd server reads only the env file, so these must too.
+fn store_python(p: &Paths) -> Command {
+    let mut c = python(&p.runtime);
+    c.env_remove("TAPEDECK_DATA").env_remove("TAPEDECK_LIBRARY");
+    c
+}
+
+/// The owner's sign-in username, or `None` while the owner has no username and password yet.
+pub fn owner_login(p: &Paths) -> Result<Option<String>, LocalError> {
+    let code = format!("{STORE_PRELUDE}print(Store().login_for('owner') or '')");
+    let out = store_python(p).args(["-I", "-c", &code]).arg(&p.env).output()?;
+    if !out.status.success() {
+        return Err(LocalError::Tokens(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok((!name.is_empty()).then_some(name))
+}
+
+/// Gives the owner account a username and password with the server's own rules. `Err` is a sentence to show
+/// under the form ("username 'x' is taken", "passwords need at least 6 characters"). The password goes over
+/// stdin, never on the command line.
+pub fn set_owner_login(p: &Paths, username: &str, password: &str) -> Result<(), String> {
+    use std::io::Write;
+    let code = format!(
+        "{STORE_PRELUDE}try:\n    Store().set_login('owner', sys.argv[2], sys.stdin.readline().rstrip('\\n'))\nexcept ValueError as e:\n    sys.exit(str(e))"
+    );
+    let mut child = store_python(p)
+        .args(["-I", "-c", &code])
+        .arg(&p.env)
+        .arg(username)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A Python that died on start-up closes stdin early; its stderr below says why, not "Broken pipe".
+        let _ = stdin.write_all(format!("{password}\n").as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let line = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Tapedeck couldn't save the account").trim();
+    let mut msg = line.to_owned();
+    if let Some(first) = msg.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    Err(msg)
+}
+
 fn uid() -> u32 {
     // SAFETY: getuid has no preconditions.
     unsafe { libc::getuid() }
@@ -807,6 +862,31 @@ mod tests {
         fs::create_dir_all(p.env.parent().unwrap()).unwrap();
         fs::write(&p.env, format!("TAPEDECK_LIBRARY={}\n", library.display())).unwrap();
         (home, p, library)
+    }
+
+    /// Runs the real server code from the repo's `.venv` (skipped where there is none) against a fake home.
+    #[test]
+    fn owner_login_is_set_with_the_servers_rules() {
+        let venv = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.venv");
+        if !venv.join("bin/python3").exists() {
+            eprintln!("skipped: no .venv with the server");
+            return;
+        }
+        let (home, p, _) = data_home("owner-login");
+        let mut env = fs::read_to_string(&p.env).unwrap();
+        env.push_str(&format!("TAPEDECK_DATA={}\n", home.join("data").display()));
+        fs::write(&p.env, env).unwrap();
+        fs::create_dir_all(p.runtime.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(fs::canonicalize(&venv).unwrap(), &p.runtime).unwrap();
+
+        assert_eq!(owner_login(&p).unwrap(), None);
+        let short = set_owner_login(&p, "ak", "abc").unwrap_err();
+        assert!(short.starts_with("Passwords need at least"), "{short}");
+        let bad = set_owner_login(&p, "a b", "secret1").unwrap_err();
+        assert!(bad.starts_with("Usernames are"), "{bad}");
+        set_owner_login(&p, "ak", "secret1").unwrap();
+        assert_eq!(owner_login(&p).unwrap().as_deref(), Some("ak"));
+        assert!(home.join("data").is_dir(), "the env file's data folder was used");
     }
 
     #[test]
