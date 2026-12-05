@@ -680,8 +680,9 @@ impl App {
     }
 
     /// The 390 layout (a phone browser): header, pill row, page and a small capsule.
+    /// The phone layout: a narrow window, or one where even the round search button can't fit the top bar.
     pub(crate) fn narrow(&self) -> bool {
-        self.window.width < th::NARROW_BELOW
+        self.window.width < th::NARROW_BELOW || self.top_bar_need(true) > self.panel_width()
     }
 
     /// The Now Playing column shows at 1100 px and up unless the user hid it (⌘\).
@@ -806,17 +807,20 @@ impl App {
     /// Width the top bar needs: history arrows, the seven tabs, the divider, search (full field or the round
     /// button), the account button, row spacing and padding. Mirrors `view::top_bar`.
     pub(crate) fn top_bar_need(&self, compact_search: bool) -> f32 {
-        use crate::widgets::text_width;
-        const TABS: [&str; 7] = ["Discover", "Library", "Likes", "History", "Activity", "Privacy", "System"];
-        let tabs: f32 = TABS.iter().map(|l| text_width(l, th::BUTTON).ceil() + 2.0 * th::NAV_PILL_PAD).sum();
-        // Room for the Activity count badge, which comes and goes.
-        let badge = th::HINT_GAP + 2.0 * th::BADGE_PAD + text_width("99", th::BADGE).ceil();
+        // The tab labels never change, so they are measured once (this runs on every frame).
+        static TEXT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let text = *TEXT.get_or_init(|| {
+            use crate::widgets::text_width;
+            const TABS: [&str; 7] = ["Discover", "Library", "Likes", "History", "Activity", "Privacy", "System"];
+            let tabs: f32 = TABS.iter().map(|l| text_width(l, th::BUTTON).ceil() + 2.0 * th::NAV_PILL_PAD).sum();
+            // Room for the Activity count badge, which comes and goes.
+            tabs + th::HINT_GAP + 2.0 * th::BADGE_PAD + text_width("99", th::BADGE).ceil()
+        });
         let search = if compact_search { th::SEARCH_H } else { th::SEARCH_W };
         2.0 * th::S14
             + 2.0 * th::ICON_BUTTON
             + th::S6
-            + tabs
-            + badge
+            + text
             + th::LINE_W
             + 2.0 * th::S8
             + search
@@ -3385,8 +3389,16 @@ mod tests {
         let (mut app, _) = test_app();
         let _ = app.update(Message::FeedLoaded(Ok(feed())));
         let mut compact_seen = false;
-        for w in (900..=1600).step_by(25) {
+        let mut phone_seen = false;
+        for w in (600..=1600).step_by(25) {
             let _ = app.update(Message::Resized(Size::new(w as f32, 900.0)));
+            let _ = app.view();
+            if app.narrow() {
+                // The phone layout has no top bar; it should only take over where the bar can't fit.
+                phone_seen = true;
+                assert!(app.top_bar_need(true) > app.panel_width() || (w as f32) < th::NARROW_BELOW, "width {w}: phone layout where the bar fits");
+                continue;
+            }
             let compact = app.search_is_compact();
             compact_seen |= compact;
             assert!(
@@ -3397,7 +3409,8 @@ mod tests {
             );
             let _ = app.view();
         }
-        assert!(compact_seen, "the narrow end of the range should use the round search button");
+        assert!(compact_seen, "a mid width should use the round search button");
+        assert!(phone_seen, "the narrow end of the range should use the phone layout");
         let _ = app.update(Message::Resized(Size::new(1440.0, 900.0)));
         assert!(!app.search_is_compact(), "the default 1440 window keeps the full search field");
     }
