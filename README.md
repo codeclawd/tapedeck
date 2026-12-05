@@ -15,9 +15,9 @@ A self-hosted music backend for YouTube Music and Spotify, with a Mac app, a web
 [![Navidrome](https://img.shields.io/badge/works%20with-Navidrome-0084FF)](https://www.navidrome.org/)
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-[![A 15-second film of the tapedeck Mac app: setup, Discover, search and the phone layout](docs/screenshots/film.webp)](https://github.com/codeclawd/tapedeck/releases/download/v0.1.0/tapedeck-film.mp4)
+[![A 15-second film of the tapedeck Mac app: setup, Discover, search and the phone layout](docs/screenshots/film.webp)](https://gettapedeck.pages.dev)
 
-<sub>Click for the version with sound.</sub>
+<sub>Click to watch it with sound.</sub>
 
 </div>
 
