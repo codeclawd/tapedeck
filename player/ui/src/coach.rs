@@ -13,7 +13,7 @@ pub enum Side {
 }
 
 /// Space kept between the bubble and the window edge.
-const EDGE: f32 = 12.0;
+const EDGE: f32 = 24.0;
 
 pub struct Coach<'a, Message> {
     content: Element<'a, Message>,
