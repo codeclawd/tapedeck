@@ -22,8 +22,7 @@ const STEP_START: &str = "Starting the server…";
 const STEP_SIGN_IN: &str = "Signing you in…";
 const USING_FOLDER: &str = "Using your music folder:";
 const OFFLINE: &str = "You're offline. Tapedeck needs the internet to search and play. It will reconnect by itself.";
-const PORT_BUSY: &str =
-    "Another app is using port 4540, so Tapedeck can't start its server. Quit that app, then click Try Again.";
+const PORT_BUSY: &str = "Other apps are using every port Tapedeck can use (4540 to 4560), so it can't start its server. Quit one of them, then click Try Again.";
 const STOPPED: &str = "Tapedeck's server stopped and didn't restart.";
 const SWITCHED_OFF: &str = "Tapedeck's background server is turned off in System Settings → General → Login Items. Turn Tapedeck on there, then click Try Again.";
 const UPGRADE_FAILED: &str =
@@ -192,23 +191,27 @@ fn prepare(p: Paths, home: PathBuf, library: Option<PathBuf>, res: Option<PathBu
     let lib = library
         .or_else(|| env_text.as_deref().and_then(local::library_of))
         .unwrap_or_else(|| home.join("Music/Tapedeck"));
-    if !(local::is_loaded() && local::healthy(local::PORT)) {
-        match local::port_state(local::PORT) {
+    let mut port = local::port(&p);
+    if !(local::is_loaded() && local::healthy(port)) {
+        match local::port_state(port) {
             PortState::Free => {}
-            PortState::Other => return Err(Fault::PortBusy),
+            // Another program holds the port: move to the next free one instead of asking the user to quit it.
+            PortState::Other => port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?,
             PortState::Tapedeck => {
                 // F4: a hand-made server for the same env file: use it and install nothing.
                 let token = env_text.as_deref().and_then(local::owner_token);
-                if !local::is_loaded() && token.is_some_and(|t| local::token_works(local::PORT, &t)) {
+                if !local::is_loaded() && token.is_some_and(|t| local::token_works(port, &t)) {
+                    local::save_port(&p, port).map_err(|e| fail(e.into()))?;
                     local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
                     return Ok(Prepared { reused: true, ..Default::default() });
                 }
                 if !local::is_loaded() {
-                    return Err(Fault::PortBusy);
+                    port = local::free_port(local::port_state).ok_or(Fault::PortBusy)?;
                 }
             }
         }
     }
+    local::save_port(&p, port).map_err(|e| fail(e.into()))?;
     std::fs::create_dir_all(&lib).map_err(|e| fail(e.into()))?;
     local::write_env(&p, &lib).map_err(fail)?;
     local::write_mode(&p, Mode::Local).map_err(|e| fail(e.into()))?;
@@ -236,8 +239,9 @@ fn prepare(p: Paths, home: PathBuf, library: Option<PathBuf>, res: Option<PathBu
 /// Tokens, agent, health, then the owner check that `sign_in` relies on: the token goes to 127.0.0.1:4540 only
 /// when this user's process (our launchd job, when it runs) is the one listening; otherwise F3.
 fn start(p: Paths, prep: Prepared) -> Result<Prepared, Fault> {
+    let port = local::port(&p);
     let prep = start_server(p, prep)?;
-    if local::token_target_ok(local::PORT) { Ok(prep) } else { Err(Fault::PortBusy) }
+    if local::token_target_ok(port) { Ok(prep) } else { Err(Fault::PortBusy) }
 }
 
 /// Rolls back to the previous runtime when a fresh upgrade never answers (F8).
@@ -247,7 +251,7 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
     }
     local::init_tokens(&p).map_err(|e| Fault::Failed(e.to_string()))?;
     let launch = |p: &Paths| -> Result<(), Fault> {
-        if local::is_loaded() && local::healthy(local::PORT) {
+        if local::is_loaded() && local::healthy(local::port(p)) {
             return Ok(());
         }
         match local::bootstrap(p) {
@@ -255,7 +259,7 @@ fn start_server(p: Paths, mut prep: Prepared) -> Result<Prepared, Fault> {
             Err(LocalError::Launchd { disabled: true, .. }) => return Err(Fault::SwitchedOff),
             Err(e) => return Err(if local::is_disabled() { Fault::SwitchedOff } else { Fault::Failed(e.to_string()) }),
         }
-        local::wait_healthy(local::PORT, HEALTH_BUDGET)
+        local::wait_healthy(local::port(p), HEALTH_BUDGET)
             .map_err(|_| if local::is_disabled() { Fault::SwitchedOff } else { Fault::Stopped })
     };
     match launch(&p) {
@@ -346,7 +350,7 @@ impl Setup {
         if let Some(t0) = self.continued.take() {
             eprintln!("setup: signed in {:.1} s after Continue", t0.elapsed().as_secs_f32());
         }
-        let session = Session { base: local::LOCAL_BASE.to_owned(), token };
+        let session = Session { base: local::local_base(local::port(&self.p)), token };
         Task::batch([app.update(AppMsg::LoginDone(Ok(session))).map(Msg::App), Task::done(Msg::Poll)])
     }
 
@@ -460,10 +464,11 @@ impl Setup {
                 }
                 self.polling = true;
                 let watch = matches!(self.stage, Stage::Off) && self.mode == Some(Mode::Local);
+                let port = local::port(&self.p);
                 blocking(move || {
-                    let healthy = watch.then(|| local::healthy(local::PORT));
+                    let healthy = watch.then(|| local::healthy(port));
                     let disabled = healthy == Some(false) && local::is_disabled();
-                    Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address() }
+                    Msg::Polled { healthy, online: local::online(), disabled, lan: local::lan_address(port) }
                 })
                 .map(|m| m.unwrap_or(Msg::Polled { healthy: None, online: true, disabled: false, lan: None }))
             }
